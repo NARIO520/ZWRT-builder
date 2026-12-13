@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       zwrt_ref:
-        description: "Upstream fxfall/ZWRT branch, tag, or commit SHA"
+        description: "Upstream fxfall/ZWRT branch, tag, or commit SHA (default: next)"
         type: string
-        default: "master"
+        default: "next"
       force_rebuild:
         description: "Rebuild even if toolchain cache already exists"
         type: boolean
@@ -45,7 +45,7 @@ jobs:
 
       - name: Clone upstream fxfall/ZWRT (shallow)
         env:
-          ZWRT_REF: ${{ inputs.zwrt_ref || 'master' }}
+          ZWRT_REF: ${{ inputs.zwrt_ref || 'next' }}
         run: |
           sudo mkdir -p /workdir
           sudo chown "$(id -u):$(id -g)" /workdir
@@ -161,10 +161,10 @@ jobs:
           gh release upload toolchain-cache "$TARBALL" -R "$GH_REPO" --clobber
           rm -f "$TARBALL"
 
-          # Prune older toolchain cache assets, keeping the latest 2
+          # Prune older toolchain cache assets, keeping the latest 3
           mapfile -t OLD_ASSETS < <(
             gh release view toolchain-cache -R "$GH_REPO" --json assets \
-              --jq '.assets | map(select(.name | startswith("toolchain-tc-ubuntu2404-x86_64-"))) | sort_by(.updatedAt) | reverse | .[2:] | .[].name'
+              --jq '.assets | map(select(.name | startswith("toolchain-tc-ubuntu2404-x86_64-"))) | sort_by(.updatedAt) | reverse | .[3:] | .[].name'
           )
           for old in "${OLD_ASSETS[@]}"; do
             [ -n "$old" ] || continue
@@ -177,7 +177,7 @@ jobs:
           {
             echo "### ZWRT Toolchain Cache Summary"
             echo "- **Runner**: \`ubuntu-24.04\` (x86_64)"
-            echo "- **Upstream ZWRT**: \`${{ steps.meta.outputs.zwrt_short_sha }}\` (Linux \`${{ steps.meta.outputs.kernel_version }}\`)"
+            echo "- **Upstream ZWRT**: \`${{ inputs.zwrt_ref || 'next' }}\` @ \`${{ steps.meta.outputs.zwrt_short_sha }}\` (Linux \`${{ steps.meta.outputs.kernel_version }}\`)"
             echo "- **Toolchain Key**: \`${{ steps.meta.outputs.toolchain_key }}\`"
             echo "- **Already Cached**: \`${{ steps.check.outputs.exists }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

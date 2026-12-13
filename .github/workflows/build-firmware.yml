@@ -9,7 +9,6 @@ on:
         default: "zte_f7005mv3"
         options:
           - zte_f7005mv3
-          - zte_f7005mv3-perf
           - all
           - pon-nowifi
           - pon-wifi
@@ -36,9 +35,9 @@ on:
           - mt76
           - none
       zwrt_ref:
-        description: "Upstream fxfall/ZWRT branch, tag, or commit SHA"
+        description: "Upstream fxfall/ZWRT branch, tag, or commit SHA (default: next)"
         type: string
-        default: "master"
+        default: "next"
       publish_release:
         description: "Publish firmware images to GitHub Releases"
         type: boolean
@@ -93,6 +92,7 @@ jobs:
       deploy_pages: ${{ steps.matrix.outputs.deploy_pages }}
       multi_job: ${{ steps.matrix.outputs.multi_job }}
       job_count: ${{ steps.matrix.outputs.job_count }}
+      zwrt_branch: ${{ steps.plan.outputs.zwrt_branch }}
       zwrt_sha: ${{ steps.meta.outputs.zwrt_sha }}
       zwrt_short_sha: ${{ steps.meta.outputs.zwrt_short_sha }}
       kernel_version: ${{ steps.meta.outputs.kernel_version }}
@@ -127,7 +127,7 @@ jobs:
 
       - name: Shallow clone upstream fxfall/ZWRT to pin exact commit SHA
         env:
-          ZWRT_REF: ${{ inputs.zwrt_ref || 'master' }}
+          ZWRT_REF: ${{ inputs.zwrt_ref || 'next' }}
         run: |
           sudo mkdir -p /workdir
           sudo chown "$(id -u):$(id -g)" /workdir
@@ -168,6 +168,9 @@ jobs:
 
       - name: Finalize plan outputs
         id: plan
+        env:
+          ZWRT_REF: ${{ inputs.zwrt_ref || 'next' }}
+          ZWRT_SHA: ${{ steps.meta.outputs.zwrt_sha }}
         run: |
           TARGET="${{ inputs.target || 'zte_f7005mv3' }}"
           WIFI_DRIVER="${{ inputs.wifi_driver || 'mt76' }}"
@@ -177,6 +180,22 @@ jobs:
           [ -n "$PUBLISH_APK_REPO" ] || PUBLISH_APK_REPO="true"
           NO_CACHE="${{ inputs.no_cache }}"
           [ -n "$NO_CACHE" ] || NO_CACHE="false"
+          ZWRT_BRANCH="next"
+          if git ls-remote --exit-code --heads "$ZWRT_REPO" "refs/heads/${ZWRT_REF}" >/dev/null 2>&1; then
+            ZWRT_BRANCH="$ZWRT_REF"
+          else
+            MATCHED_BRANCH="$(
+              git ls-remote --heads "$ZWRT_REPO" 2>/dev/null \
+                | awk -v sha="$ZWRT_SHA" '$1 == sha { sub("^refs/heads/", "", $2); print $2 }'
+            )"
+            if printf '%s\n' "$MATCHED_BRANCH" | grep -Fxq "next"; then
+              ZWRT_BRANCH="next"
+            elif printf '%s\n' "$MATCHED_BRANCH" | grep -Fxq "master"; then
+              ZWRT_BRANCH="master"
+            elif [ -n "$MATCHED_BRANCH" ]; then
+              ZWRT_BRANCH="$(printf '%s\n' "$MATCHED_BRANCH" | head -n1)"
+            fi
+          fi
           BUILD_DATE="$(date -u +%Y%m%d-%H%M)"
           TAG="${TARGET}-${BUILD_DATE}-${{ steps.meta.outputs.zwrt_short_sha }}"
           {
@@ -185,6 +204,7 @@ jobs:
             echo "publish_release=${PUBLISH_RELEASE}"
             echo "publish_apk_repo=${PUBLISH_APK_REPO}"
             echo "no_cache=${NO_CACHE}"
+            echo "zwrt_branch=${ZWRT_BRANCH}"
             echo "release_tag=${TAG}"
           } >> "$GITHUB_OUTPUT"
 
@@ -308,7 +328,7 @@ jobs:
 
           mapfile -t OLD_ASSETS < <(
             gh release view toolchain-cache -R "$GH_REPO" --json assets \
-              --jq '.assets | map(select(.name | startswith("toolchain-tc-ubuntu2404-x86_64-"))) | sort_by(.updatedAt) | reverse | .[2:] | .[].name'
+              --jq '.assets | map(select(.name | startswith("toolchain-tc-ubuntu2404-x86_64-"))) | sort_by(.updatedAt) | reverse | .[3:] | .[].name'
           )
           for old in "${OLD_ASSETS[@]}"; do
             [ -n "$old" ] || continue
@@ -361,29 +381,17 @@ jobs:
 
       - name: Generate effective .config for ${{ matrix.id }}
         id: cfg
-        env:
-          KERNEL_CFG: ${{ matrix.kernel_config }}
         run: |
           CFG_FILE="/tmp/${{ matrix.id }}.effective.config"
           bash scripts/gen-config.sh \
             --mode "${{ matrix.mode }}" \
             --profiles "${{ matrix.profiles }}" \
-            --openwrt-profiles "${{ matrix.openwrt_profiles || matrix.profiles }}" \
             --wifi "${{ matrix.wifi }}" \
             --apk-repo "${{ matrix.apk_repo }}" \
             --build-ib "${{ matrix.build_ib }}" \
             --out "$CFG_FILE"
-          if [ -n "$KERNEL_CFG" ]; then
-            if [ ! -f "$KERNEL_CFG" ]; then
-              echo "ERROR: Missing kernel_config file: ${KERNEL_CFG}" >&2
-              exit 1
-            fi
-            CFG_HASH="$(cat "$CFG_FILE" "$KERNEL_CFG" | sha256sum | cut -c1-16)"
-          else
-            CFG_HASH="$(sha256sum "$CFG_FILE" | cut -c1-16)"
-          fi
           echo "config_file=${CFG_FILE}" >> "$GITHUB_OUTPUT"
-          echo "config_hash=${CFG_HASH}" >> "$GITHUB_OUTPUT"
+          echo "config_hash=$(sha256sum "$CFG_FILE" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Restore feeds/ cache
         if: needs.plan.outputs.no_cache != 'true'
@@ -500,11 +508,9 @@ jobs:
       - name: Configure .config, pre-installed APK feed & touch toolchain stamps
         env:
           CFG_FILE: ${{ steps.cfg.outputs.config_file }}
-          KERNEL_CFG: ${{ matrix.kernel_config }}
           WIFI_MODE: ${{ matrix.wifi }}
           APK_REPO: ${{ matrix.apk_repo }}
         run: |
-          rm -f "$ZWRT_DIR/env/kernel-config"
           if [ "$APK_REPO" != "true" ]; then
             PROBE_PROFILE="zte_f7005mv3"
             PROBE_MODE="single"
@@ -529,11 +535,6 @@ jobs:
           fi
 
           cp "$CFG_FILE" "$ZWRT_DIR/.config"
-          if [ -n "$KERNEL_CFG" ]; then
-            mkdir -p "$ZWRT_DIR/env"
-            cp "$KERNEL_CFG" "$ZWRT_DIR/env/kernel-config"
-            echo "[OK] Installed custom kernel config override: ${KERNEL_CFG} -> ${ZWRT_DIR}/env/kernel-config"
-          fi
           bash scripts/run-in-env.sh "
             make defconfig
             make prereq
@@ -592,34 +593,6 @@ jobs:
             fi
             make -j$(($(nproc) + 1)) || make -j1 V=s
           '
-
-      - name: Verify custom kernel config overrides
-        if: matrix.kernel_config != ''
-        run: |
-          KCFG="$(find "$ZWRT_DIR/build_dir" -maxdepth 4 -path '*/linux-zte_zx279133/linux-*/.config' | head -n1)"
-          if [ -z "$KCFG" ] || [ ! -f "$KCFG" ]; then
-            echo "ERROR: Could not locate compiled Linux .config under $ZWRT_DIR/build_dir" >&2
-            exit 1
-          fi
-          echo "=== Verifying kernel .config ($KCFG) ==="
-          FAILED=0
-          for expected in \
-            "# CONFIG_UNMAP_KERNEL_AT_EL0 is not set" \
-            "# CONFIG_ARM64_SW_TTBR0_PAN is not set" \
-            "# CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY is not set" \
-            "# CONFIG_NUMA is not set" \
-            "CONFIG_NR_CPUS=2"; do
-            if ! grep -Fxq "$expected" "$KCFG"; then
-              echo "[FAIL] Missing expected kernel config: $expected" >&2
-              FAILED=1
-            else
-              echo "[OK] $expected"
-            fi
-          done
-          if [ "$FAILED" -ne 0 ]; then
-            grep -E "UNMAP_KERNEL_AT_EL0|SW_TTBR0_PAN|MITIGATE_SPECTRE_BRANCH_HISTORY|NUMA|NR_CPUS" "$KCFG" || true
-            exit 1
-          fi
 
       - name: Print ccache stats & prepare for saving
         id: ccache-prep
@@ -743,7 +716,8 @@ jobs:
             "${{ matrix.profiles }}" \
             "${{ matrix.wifi }}" \
             "${{ needs.plan.outputs.zwrt_sha }}" \
-            "${{ needs.plan.outputs.kernel_version }}"
+            "${{ needs.plan.outputs.kernel_version }}" \
+            "${{ needs.plan.outputs.zwrt_branch }}"
 
       - name: Upload firmware workflow artifact
         uses: actions/upload-artifact@v4
@@ -758,11 +732,8 @@ jobs:
             echo "### Build Job Summary: \`${{ matrix.id }}\`"
             echo "- **Label**: ${{ matrix.label }}"
             echo "- **Profiles**: \`${{ matrix.profiles }}\`"
-            if [ -n "${{ matrix.kernel_config }}" ]; then
-              echo "- **Kernel Config**: \`${{ matrix.kernel_config }}\`"
-            fi
             echo "- **Wi-Fi Driver**: \`${{ matrix.wifi }}\`"
-            echo "- **Upstream ZWRT**: \`${{ needs.plan.outputs.zwrt_short_sha }}\` (Linux \`${{ needs.plan.outputs.kernel_version }}\`)"
+            echo "- **Upstream ZWRT**: \`${{ needs.plan.outputs.zwrt_branch }}\` @ \`${{ needs.plan.outputs.zwrt_short_sha }}\` (Linux \`${{ needs.plan.outputs.kernel_version }}\`)"
             echo "- **Docker Build Env**: \`${USE_DOCKER:-false}\` (\`${BUILD_IMAGE}\`)"
             echo "- **No-Cache Clean Build**: \`${{ needs.plan.outputs.no_cache }}\`"
             echo "- **Feeds Pinned**: \`${{ needs.plan.outputs.feeds_pinned }}\` (Cache Hit: \`${{ steps.feeds-cache.outputs.cache-hit || 'false' }}\`)"
@@ -819,7 +790,7 @@ jobs:
             echo "> 其余 14 款 ZWRT 机型（含 SR1010 路由、其他无 Wi-Fi 光猫、5 款 MT7916 Wi-Fi 6 光猫的开源 \`mt76\` 固件及 G7715V5 Wi-Fi 7 光猫的内置 \`ath12k\` 固件）均基于上游配置自动云编译产出，**维护者无对应真机、未经实机验证**。刷机前请务必备份原厂关键分区并确认 TTL 救砖方案。"
             echo ""
             echo "- **Target**: \`${TARGET}\` (Wi-Fi driver mode: \`${WIFI_DRIVER}\`, parallel build jobs: \`${{ needs.plan.outputs.job_count }}\`)"
-            echo "- **Upstream ZWRT**: [fxfall/ZWRT@${{ needs.plan.outputs.zwrt_short_sha }}](https://github.com/fxfall/ZWRT/commit/${{ needs.plan.outputs.zwrt_sha }})"
+            echo "- **Upstream ZWRT**: [fxfall/ZWRT@${{ needs.plan.outputs.zwrt_branch }} (${{ needs.plan.outputs.zwrt_short_sha }})](https://github.com/fxfall/ZWRT/commit/${{ needs.plan.outputs.zwrt_sha }})"
             echo "- **Linux Kernel**: \`${{ needs.plan.outputs.kernel_version }}\`"
             echo "- **Toolchain Key**: \`${{ needs.plan.outputs.toolchain_key }}\`"
             echo "- **Workflow Run**: [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
@@ -903,7 +874,8 @@ jobs:
             "$PAGES_URL" \
             "$APK_SOURCE_JOB" \
             "${{ needs.plan.outputs.zwrt_sha }}" \
-            "${{ needs.plan.outputs.kernel_version }}"
+            "${{ needs.plan.outputs.kernel_version }}" \
+            "${{ needs.plan.outputs.zwrt_branch }}"
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3

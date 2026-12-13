@@ -6,7 +6,7 @@ set -euo pipefail
 # interactive searchable package directory tree, and per-directory index.html).
 #
 # Usage:
-#   stage-apk-repo.sh <src_root> <site_dir> <base_url> <profile> <zwrt_sha> <kernel_ver>
+#   stage-apk-repo.sh <src_root> <site_dir> <base_url> <profile> <zwrt_sha> <kernel_ver> [zwrt_branch]
 #
 # <src_root> can be either:
 #   - a live ZWRT build dir containing bin/targets/zte/zx279133/packages, bin/packages/aarch64_cortex-a53, public-key.pem
@@ -18,6 +18,7 @@ BASE_URL="${3:?Missing base_url}"
 PROFILE="${4:?Missing profile}"
 ZWRT_SHA="${5:?Missing zwrt_sha}"
 KERNEL_VER="${6:?Missing kernel_ver}"
+ZWRT_BRANCH="${7:-next}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -64,6 +65,7 @@ python3 "${SCRIPT_DIR}/build-pages-site.py" \
   --base-url "$BASE_URL" \
   --builder-repo "$BUILDER_REPO" \
   --upstream-repo "fxfall/ZWRT" \
+  --upstream-branch "$ZWRT_BRANCH" \
   --profile "$PROFILE" \
   --zwrt-sha "$ZWRT_SHA" \
   --kernel-ver "$KERNEL_VER" \

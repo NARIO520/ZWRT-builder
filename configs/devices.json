@@ -12,20 +12,6 @@
       "note": "维护者唯一自持并实测的主力机型（ZX279133，16M kernel + 233M UBI）"
     },
     {
-      "slug": "zte_f7005mv3-perf",
-      "openwrt_profile": "zte_f7005mv3",
-      "name": "ZTE ZXHN F7005MV3+ (A53 内核调优测试)",
-      "category": "pon-nowifi",
-      "group": "pon-nowifi-test",
-      "wifi": false,
-      "has_sysupgrade": true,
-      "tested_by_maintainer": false,
-      "kernel_config": "configs/zte_f7005mv3-perf.kconfig",
-      "allow_apk_repo": false,
-      "include_in_all": false,
-      "note": "测试专用：基于 F7005MV3，关闭 KPTI / SW_TTBR0_PAN / Spectre-BHB / NUMA，NR_CPUS=2，PREEMPT_NONE（vermagic 与标准内核不同）"
-    },
-    {
       "slug": "zte_f7005tv3",
       "name": "ZTE ZXHN F7005TV3 (中国电信无 Wi-Fi)",
       "category": "pon-nowifi",
@@ -123,7 +109,7 @@
       "wifi": true,
       "has_sysupgrade": true,
       "tested_by_maintainer": false,
-      "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6，开源 mt76 驱动，暂不含 FTTR mini-OLT）"
+      "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6，开源 mt76 驱动，ZX279201 2.5G 伴随桥，暂不含 FTTR mini-OLT）"
     },
     {
       "slug": "skyworth_sk-d849n-cu",
@@ -153,7 +139,7 @@
       "wifi": true,
       "has_sysupgrade": true,
       "tested_by_maintainer": false,
-      "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6，开源 mt76 驱动，暂不含 FTTR mini-OLT）"
+      "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6，开源 mt76 驱动，ZX279201 2.5G 伴随桥，暂不含 FTTR mini-OLT）"
     },
     {
       "slug": "zte_g7715v5",

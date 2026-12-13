@@ -1,12 +1,12 @@
 # ZWRT-builder
 
-面向 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（ImmortalWrt 25.12 + Linux 7.3.7，中兴 ZX279133 / ZX279132 平台）的高速 GitHub Actions 云编译仓库，使用 `ubuntu-24.04` (x86_64) Runner，支持 **全部 15 款 ZWRT 机型**，涵盖 MT7916 Wi-Fi 6 机型的 **开源 `mt76` 驱动** 以及 QCN9224 Wi-Fi 7 机型的 **内置开源 `ath12k` 驱动** 构建。
+面向 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) **`next` 分支**（ZWRT v4.0 / `ZFP V4.0`，ImmortalWrt 25.12 + Linux 7.3.8，中兴 ZX279133 / ZX279132 平台）的高速 GitHub Actions 云编译仓库，使用 `ubuntu-24.04` (x86_64) Runner，支持 **全部 15 款 ZWRT 机型**，涵盖 MT7916 Wi-Fi 6 机型的 **开源 `mt76` 驱动** 以及 QCN9224 Wi-Fi 7 机型的 **内置开源 `ath12k` 驱动** 构建（亦支持通过 `zwrt_ref` 手动指定 `master` 或任意提交 SHA）。
 
 > [!IMPORTANT]
 > **维护者实机持有声明（请务必阅读）**
 > - 维护者本人**仅持有并实机测试过 `ZTE ZXHN F7005MV3` (`zte_f7005mv3`) 一款设备**。
 > - 其余 14 款机型（含 SR1010 系列路由、其他无 Wi-Fi 光猫、5 款 MT7916 Wi-Fi 6 光猫的开源 `mt76` 固件，以及 G7715V5 Wi-Fi 7 光猫的内置 `ath12k` 固件）均严格按照上游 `fxfall/ZWRT` 的官方板型与驱动方案自动云编译产出，**维护者无对应真机、未经实机验证**。
-> - 刷写非 `zte_f7005mv3` 固件前，请务必查阅上游 [`docs/README.md`](https://github.com/fxfall/ZWRT/blob/master/docs/README.md) 做好原厂闪存/校准分区备份并确认 TTL 救砖方式。
+> - 刷写非 `zte_f7005mv3` 固件前，请务必查阅上游 [`docs/README.md`](https://github.com/fxfall/ZWRT/blob/next/docs/README.md) 做好原厂闪存/校准分区备份并确认 TTL 救砖方式。
 
 ---
 
@@ -15,7 +15,6 @@
 | 分类 | Target Profile | 机型名称 | 无线驱动支持 | 维护者实测状态 | 备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **无 Wi-Fi 光猫**<br>(`pon-nowifi`) | **`zte_f7005mv3`** | **ZTE ZXHN F7005MV3** | 无 | **已自持实测（默认目标）** | 16M `kernel` + 233M UBI |
-| | `zte_f7005mv3-perf` | ZTE ZXHN F7005MV3+ *(A53 调优测试)* | 无 | 测试变体 | 关闭 KPTI / SW PAN / Spectre-BHB / NUMA，`NR_CPUS=2` |
 | | `zte_f7005tv3` | ZTE ZXHN F7005TV3 *(电信)* | 无 | 无真机 / 未实测 | SecBoot 16M `kernel` + 216M UBI（保留 4M `parameter tags`） |
 | | `star_sg350h` | STAR SG350H *(兼容 SG351 / SG350 v1.1)* | 无 | 无真机 / 未实测 | `zxboot` 32M FIT + 211M UBI |
 | | `cmdc_hx5-9salite` | CMDC HX5-9saLite *(OEM F627 V6.0)* | 无 | 无真机 / 未实测 | `zxboot` 32M FIT (`conf@00180491`) + 211M UBI |
@@ -62,10 +61,10 @@
    - `configs/optional-packages.config` 中的扩展包（含 `configs/external-packages.conf` 引入的第三方仓库如 [`Nattsu39/luci-app-aegis`](https://github.com/Nattsu39/luci-app-aegis)）以 `=m` 编译（不预装进固件）并部署至 **https://nattsu39.github.io/ZWRT-builder/**。
    - 同时在固件编译阶段通过 `scripts/gen-apk-repo-list.py` 自动将本项目软件源写入固件 `/etc/apk/repositories.d/zwrt-builder.list`（连同签名公钥 `/etc/apk/keys/public-key.pem`）。
    - Pages 首页同时集成：
-     - **版本状态卡片**：展示当前编译的 `fxfall/ZWRT` Commit SHA、远程 `fxfall/ZWRT@master` 最新 Commit SHA（实时检测是否落后）以及当前 `ZWRT-builder` 工作流 Commit SHA；
+     - **版本状态卡片**：展示当前编译的 `fxfall/ZWRT` 分支与 Commit SHA、远程 `fxfall/ZWRT@next` 最新 Commit SHA（实时检测是否落后）以及当前 `ZWRT-builder` 工作流 Commit SHA；
      - **最新固件下载列表**：自动汇总所有 GitHub Releases 中各机型（及无线 `mt76` / `ath12k` 变体）的最新 `sysupgrade.bin` / `initramfs.itb` 直链；
      - **可搜索包目录树**：按目录结构展开所有 `.apk` 与 `packages.adb`，支持关键词筛选、复制直链与**单包直接下载**（每个 Feed 子目录亦生成静态 `index.html` 防 404）。
-   - 仅从标准无无线或兼容内核任务发布在线源（保证 `kmod-*` 与 `zte_f7005mv3` 的 Linux 7.3.7 `vermagic` 完全匹配）。
+   - 仅从标准无无线或兼容内核任务发布在线源（保证 `kmod-*` 与 `zte_f7005mv3` 的 Linux 7.3.x `vermagic` 完全匹配）。
 
 ---
 
@@ -77,14 +76,13 @@
 │   ├── build-docker-env.yml # 预构建 Ubuntu 24.04 x86_64 Docker 编译环境（推送至 GHCR）
 │   ├── build-firmware.yml   # 全机型 / 单机型主编译与发布流水线
 │   ├── build-toolchain.yml  # 工具链缓存独立构建 / 每周巡检流水线
-│   └── poll-upstream.yml    # 每小时轮询 fxfall/ZWRT@master 更新并在有新提交时自动触发编译
+│   └── poll-upstream.yml    # 每小时轮询 fxfall/ZWRT@next 更新并在有新提交时自动触发编译
 ├── docker/
 │   └── Dockerfile           # 预装全部 ZWRT 编译依赖的 Docker 环境定义
 ├── configs/
 │   ├── devices.json             # 全部 15 款 ZWRT 设备元数据与分组注册表
 │   ├── common.config            # 公共 CI 加速选项（DEVEL/CCACHE/AUTOREMOVE/BPF_TOOLCHAIN_HOST）
 │   ├── zte_f7005mv3.config      # 维护者主力机型 F7005MV3 独立种子配置
-│   ├── zte_f7005mv3-perf.kconfig # F7005MV3+ A53 内核调优测试配置片段（env/kernel-config）
 │   ├── wifi-mt76.config         # MT7916 开源 mt76 驱动配置片段
 │   ├── external-packages.conf   # 外部第三方 OpenWrt 包仓库清单（注入 package/custom/，保持上游 feeds 锁定缓存）
 │   └── optional-packages.config # 在线 APK 源可选包清单（全部 =m）
@@ -131,7 +129,7 @@ apk update
 ## 使用方式（`gh` CLI）
 
 > [!NOTE]
-> **自动轮询上游更新**：`poll-upstream.yml` 每小时（`:17` 分）自动检测 `fxfall/ZWRT@master` 是否有新提交；若检测到新提交且当前无进行中的构建，会自动按精确 Commit SHA 触发 `build-firmware.yml`（默认 `target=all`、`wifi_driver=mt76`），并通过 Actions Cache 去重与 Release 校验避免重复或失败死循环。如需修改自动编译目标，可在 GitHub 仓库 `Settings -> Secrets and variables -> Actions -> Variables` 中设置 `AUTO_BUILD_TARGET` 与 `AUTO_BUILD_WIFI_DRIVER`。
+> **自动轮询上游更新**：`poll-upstream.yml` 每小时（`:17` 分）自动检测 `fxfall/ZWRT@next` 是否有新提交；若检测到新提交且当前无进行中的构建，会自动按精确 Commit SHA 触发 `build-firmware.yml`（默认 `target=all`、`wifi_driver=mt76`），并通过 Actions Cache 去重与 Release 校验避免重复或失败死循环。如需修改自动编译目标或上游分支，可在 GitHub 仓库 `Settings -> Secrets and variables -> Actions -> Variables` 中设置 `AUTO_BUILD_TARGET`、`AUTO_BUILD_WIFI_DRIVER` 与 `AUTO_BUILD_ZWRT_BRANCH`。
 
 ```bash
 # 1. 默认：编译维护者自持主力机型 F7005MV3 并更新在线 APK 软件源
@@ -154,8 +152,10 @@ gh workflow run build-firmware.yml -R Nattsu39/ZWRT-builder \
   -f wifi_driver=mt76 \
   -f publish_apk_repo=false
 
-# 5. 编译 F7005MV3+ A53 内核调优测试变体（不覆盖生产在线 APK 源）
-gh workflow run build-firmware.yml -R Nattsu39/ZWRT-builder -f target=zte_f7005mv3-perf
+# 5. 手动指定上游旧版 master 分支或特定提交 SHA 编译
+gh workflow run build-firmware.yml -R Nattsu39/ZWRT-builder \
+  -f target=zte_f7005mv3 \
+  -f zwrt_ref=master
 
 # 6. 在 dev 分支测试触发
 gh workflow run build-firmware.yml -R Nattsu39/ZWRT-builder --ref dev -f target=zte_f7005mv3

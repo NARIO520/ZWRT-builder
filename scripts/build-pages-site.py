@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -376,6 +377,7 @@ def render_index_html(meta: dict[str, Any], feeds: list[dict[str, Any]], base_ur
 
     builder_repo = meta["builder_repo"]
     upstream_repo = meta["upstream_repo"]
+    upstream_branch = meta.get("upstream_branch") or "next"
     zwrt_sha = meta["zwrt_sha"]
     zwrt_short = zwrt_sha[:8]
     remote_sha = meta.get("remote_zwrt_sha") or ""
@@ -483,7 +485,7 @@ def render_index_html(meta: dict[str, Any], feeds: list[dict[str, Any]], base_ur
   <header>
     <div>
       <h1>ZWRT-builder 固件中心与在线 APK 软件源</h1>
-      <div class="muted">基于 <a href="https://github.com/{esc(upstream_repo)}">{esc(upstream_repo)}</a> · ImmortalWrt 25.12 · Linux <code>{esc(meta["kernel_version"])}</code> · <code>aarch64_cortex-a53</code></div>
+      <div class="muted">基于 <a href="https://github.com/{esc(upstream_repo)}/tree/{esc(upstream_branch)}">{esc(upstream_repo)}@{esc(upstream_branch)}</a> · ImmortalWrt 25.12 · Linux <code>{esc(meta["kernel_version"])}</code> · <code>aarch64_cortex-a53</code></div>
     </div>
     <div class="toolbar" style="margin:0">
       <a class="btn" href="https://github.com/{esc(builder_repo)}">GitHub 仓库</a>
@@ -500,16 +502,17 @@ def render_index_html(meta: dict[str, Any], feeds: list[dict[str, Any]], base_ur
   <!-- 1. Build & Remote Commit SHA Cards -->
   <section class="cards" aria-label="构建与远程版本状态">
     <div class="card">
-      <div class="card-title">当前编译上游 Commit ({esc(upstream_repo)})</div>
+      <div class="card-title">当前编译上游 Commit ({esc(upstream_repo)}@{esc(upstream_branch)})</div>
       <div class="card-val">
         <a href="https://github.com/{esc(upstream_repo)}/commit/{esc(zwrt_sha)}" title="{esc(zwrt_sha)}"><code>{esc(zwrt_short)}</code></a>
+        <span class="badge b-mt76">{esc(upstream_branch)}</span>
         <span class="badge b-tag">Linux {esc(meta["kernel_version"])}</span>
       </div>
       <div class="card-sub">完整 SHA：<code>{esc(zwrt_sha)}</code><br>页面生成时间：<span id="build-time" data-iso="{esc(meta["built_at"])}">{esc(meta["built_at_display"])}</span></div>
     </div>
 
     <div class="card">
-      <div class="card-title">远程上游最新 Commit ({esc(upstream_repo)}@master)</div>
+      <div class="card-title">远程上游最新 Commit ({esc(upstream_repo)}@{esc(upstream_branch)})</div>
       <div class="card-val">
         <a id="remote-sha-link" href="https://github.com/{esc(upstream_repo)}/commit/{esc(remote_sha or zwrt_sha)}"><code id="remote-sha-short">{esc(remote_short)}</code></a>
         <span id="remote-sync-badge" class="badge b-tag">检查中...</span>
@@ -703,7 +706,8 @@ wget -qO /etc/apk/repositories.d/zwrt-builder.list {esc(base_url)}/zwrt-builder.
       badge.className = 'badge b-tag';
       badge.textContent = '实时查询中...';
       try {{
-        const resp = await fetch(`https://api.github.com/repos/${{SITE_META.upstream_repo}}/commits/master`, {{
+        const branch = SITE_META.upstream_branch || 'next';
+        const resp = await fetch(`https://api.github.com/repos/${{SITE_META.upstream_repo}}/commits/${{encodeURIComponent(branch)}}`, {{
           headers: {{ 'Accept': 'application/vnd.github+json' }}
         }});
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -956,6 +960,7 @@ def main() -> int:
     ap.add_argument("--base-url", required=True)
     ap.add_argument("--builder-repo", required=True, help="e.g. Nattsu39/ZWRT-builder")
     ap.add_argument("--upstream-repo", default="fxfall/ZWRT")
+    ap.add_argument("--upstream-branch", default="next")
     ap.add_argument("--profile", required=True)
     ap.add_argument("--zwrt-sha", required=True)
     ap.add_argument("--kernel-ver", required=True)
@@ -985,12 +990,14 @@ def main() -> int:
 
     inventory, recent_releases = collect_latest_firmware(devices, releases)
 
-    # 2. Fetch remote upstream master HEAD commit snapshot
+    # 2. Fetch remote upstream branch HEAD commit snapshot
+    upstream_branch = args.upstream_branch.strip() or "next"
     remote_sha = ""
     remote_msg = ""
     remote_date = ""
     if not args.skip_remote_api:
-        cdata = github_get_json(f"https://api.github.com/repos/{args.upstream_repo}/commits/master", token)
+        branch_q = urllib.parse.quote(upstream_branch, safe="")
+        cdata = github_get_json(f"https://api.github.com/repos/{args.upstream_repo}/commits/{branch_q}", token)
         if isinstance(cdata, dict):
             remote_sha = cdata.get("sha") or ""
             remote_msg = (cdata.get("commit") or {}).get("message") or ""
@@ -1013,6 +1020,7 @@ def main() -> int:
     meta = {
         "builder_repo": args.builder_repo,
         "upstream_repo": args.upstream_repo,
+        "upstream_branch": upstream_branch,
         "profile": args.profile,
         "zwrt_sha": args.zwrt_sha,
         "remote_zwrt_sha": remote_sha,
@@ -1044,7 +1052,7 @@ def main() -> int:
     print(f"=== Built GitHub Pages site in {site_dir} ===")
     print(f"Feeds: {len(feeds)}, Total .apk: {total_apks}, Tree size: {tree['total_human']}")
     print(f"Firmware variants matched in Releases: {published_rows}/{len(inventory)}")
-    print(f"Compiled ZWRT SHA: {args.zwrt_sha[:8]} | Remote master SHA: {(remote_sha[:8] if remote_sha else 'N/A')}")
+    print(f"Compiled ZWRT SHA: {args.zwrt_sha[:8]} | Remote {upstream_branch} SHA: {(remote_sha[:8] if remote_sha else 'N/A')}")
     return 0
 
 

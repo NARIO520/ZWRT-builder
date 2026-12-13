@@ -46,6 +46,7 @@ def build_readme(
     slug: str,
     wifi_mode: str,
     zwrt_sha: str,
+    zwrt_branch: str,
     kernel_ver: str,
     inner_files: list[str],
 ) -> str:
@@ -72,19 +73,12 @@ def build_readme(
         f"ZWRT Firmware Bundle: {name} ({slug})",
         "=" * 64,
         f"Target Profile : {slug}",
+        f"Wi-Fi Driver   : {wifi_desc}",
+        f"Upstream Branch: {zwrt_branch}",
+        f"Upstream ZWRT  : https://github.com/fxfall/ZWRT/commit/{zwrt_sha}",
+        f"Linux Kernel   : {kernel_ver}",
+        f"Tested Status  : {tested_line}",
     ]
-    if dev.get("openwrt_profile") and dev["openwrt_profile"] != slug:
-        lines.append(f"Base Profile   : {dev['openwrt_profile']}")
-    if dev.get("kernel_config"):
-        lines.append(f"Kernel Config  : {dev['kernel_config']}")
-    lines.extend(
-        [
-            f"Wi-Fi Driver   : {wifi_desc}",
-            f"Upstream ZWRT  : https://github.com/fxfall/ZWRT/commit/{zwrt_sha}",
-            f"Linux Kernel   : {kernel_ver}",
-            f"Tested Status  : {tested_line}",
-        ]
-    )
     if note:
         lines.append(f"Device Note    : {note}")
 
@@ -101,7 +95,7 @@ def build_readme(
             "     正式持久化镜像，用于在内存版中首次 sysupgrade -n 刷入，或后续在 LuCI/SSH 日常升级。",
             "",
             "Documentation & Safety Redlines:",
-            "  https://github.com/fxfall/ZWRT/blob/master/docs/README.md",
+            f"  https://github.com/fxfall/ZWRT/blob/{zwrt_branch}/docs/README.md",
             "",
             "Online Optional APK Repository (pre-configured in /etc/apk/repositories.d/zwrt-builder.list):",
             "  https://nattsu39.github.io/ZWRT-builder/",
@@ -122,6 +116,7 @@ def main() -> int:
     ap.add_argument("--profiles", required=True, help="Comma-separated profile slugs")
     ap.add_argument("--wifi", default="none", choices=("none", "mt76"))
     ap.add_argument("--zwrt-sha", required=True)
+    ap.add_argument("--zwrt-branch", default="next")
     ap.add_argument("--kernel-ver", required=True)
     args = ap.parse_args()
 
@@ -149,18 +144,13 @@ def main() -> int:
     zip_checksums: list[str] = []
 
     for slug in profiles:
-        dev_meta = by_slug.get(slug, {"slug": slug, "name": slug})
-        openwrt_slug = dev_meta.get("openwrt_profile") or slug
-        pat = re.compile(rf"-{re.escape(openwrt_slug)}-(squashfs-sysupgrade\.bin|initramfs\.itb)$")
+        pat = re.compile(rf"-{re.escape(slug)}-(squashfs-sysupgrade\.bin|initramfs\.itb)$")
         matched = sorted(
             [p for p in target_dir.iterdir() if p.is_file() and pat.search(p.name)],
             key=lambda p: p.name,
         )
         if not matched:
-            print(
-                f"ERROR: No firmware images found in {target_dir} for profile '{slug}' (OpenWrt '{openwrt_slug}')",
-                file=sys.stderr,
-            )
+            print(f"ERROR: No firmware images found in {target_dir} for profile '{slug}'", file=sys.stderr)
             for item in sorted(target_dir.iterdir()):
                 print(f"  {item.name}", file=sys.stderr)
             return 1
@@ -173,17 +163,18 @@ def main() -> int:
         inner_sums: list[str] = []
         for src in matched:
             inner_name = src.name
-            if openwrt_slug != slug:
-                inner_name = inner_name.replace(f"-{openwrt_slug}-", f"-{slug}-", 1)
             if args.wifi == "mt76":
                 inner_name = inner_name.replace(f"{slug}-", f"{slug}-{args.wifi}-", 1)
             inner_entries.append((src, inner_name))
             inner_sums.append(f"{sha256_file(src)}  {inner_name}")
+
+        dev_meta = by_slug.get(slug, {"slug": slug, "name": slug})
         readme_txt = build_readme(
             dev=dev_meta,
             slug=slug,
             wifi_mode=args.wifi,
             zwrt_sha=args.zwrt_sha,
+            zwrt_branch=(args.zwrt_branch.strip() or "next"),
             kernel_ver=args.kernel_ver,
             inner_files=[name for _, name in inner_entries],
         )

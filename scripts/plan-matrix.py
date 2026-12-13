@@ -58,17 +58,13 @@ def main() -> int:
         wifi: str,
         cache_scope: str,
         apk_repo: bool = False,
-        kernel_config: str = "",
     ) -> None:
-        openwrt_profiles = [by_slug[s].get("openwrt_profile") or s for s in profiles]
         jobs.append(
             {
                 "id": job_id,
                 "label": label,
                 "mode": mode,
                 "profiles": ",".join(profiles),
-                "openwrt_profiles": ",".join(openwrt_profiles),
-                "kernel_config": kernel_config,
                 "wifi": wifi,
                 "cache_scope": cache_scope,
                 "apk_repo": apk_repo,
@@ -170,12 +166,10 @@ def main() -> int:
             )
     elif target in by_slug:
         dev = by_slug[target]
-        allow_apk = want_apk and bool(dev.get("allow_apk_repo", True))
-        kernel_config = dev.get("kernel_config", "")
         if dev["wifi"]:
             apk_assigned = False
             for wm in wifi_modes:
-                can_apk = allow_apk and not apk_assigned
+                can_apk = want_apk and not apk_assigned
                 if can_apk:
                     apk_assigned = True
                 tag = "mt76 开源" if wm == "mt76" else "no-wifi"
@@ -188,7 +182,6 @@ def main() -> int:
                     wifi=wm,
                     cache_scope=jid,
                     apk_repo=can_apk,
-                    kernel_config=kernel_config,
                 )
         else:
             tested_tag = "" if dev["tested_by_maintainer"] else " [untested]"
@@ -201,8 +194,7 @@ def main() -> int:
                 profiles=[target],
                 wifi="none",
                 cache_scope=target,
-                apk_repo=allow_apk,
-                kernel_config=kernel_config,
+                apk_repo=want_apk,
             )
     else:
         valid = ["all", "pon-nowifi", "pon-wifi", "routers"] + sorted(by_slug.keys())
@@ -217,10 +209,7 @@ def main() -> int:
     print(f"Wi-Fi driver: {wifi_driver}")
     print(f"Jobs ({len(jobs)}):")
     for j in jobs:
-        extra = f" | kcfg={j['kernel_config']}" if j["kernel_config"] else ""
-        if j["openwrt_profiles"] != j["profiles"]:
-            extra += f" | openwrt={j['openwrt_profiles']}"
-        print(f"  - {j['id']:24s} | mode={j['mode']:6s} | wifi={j['wifi']:6s} | apk_repo={str(j['apk_repo']):5s} | profiles={j['profiles']}{extra}")
+        print(f"  - {j['id']:24s} | mode={j['mode']:6s} | wifi={j['wifi']:6s} | apk_repo={str(j['apk_repo']):5s} | profiles={j['profiles']}")
     print(f"Deploy Pages: {deploy_pages}")
 
     gh_out = os.environ.get("GITHUB_OUTPUT")

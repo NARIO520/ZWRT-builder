@@ -2,10 +2,14 @@ name: Poll Upstream ZWRT Updates
 
 on:
   schedule:
-    # Poll upstream fxfall/ZWRT@master every hour (at :17 to avoid top-of-hour queue congestion)
+    # Poll upstream fxfall/ZWRT@next every hour (at :17 to avoid top-of-hour queue congestion)
     - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
+      zwrt_branch:
+        description: "Override upstream branch for this check (empty = repo var AUTO_BUILD_ZWRT_BRANCH or 'next')"
+        type: string
+        default: "next"
       target:
         description: "Override target for this check (empty = repo var AUTO_BUILD_TARGET or 'all')"
         type: string
@@ -30,11 +34,11 @@ concurrency:
 env:
   GH_REPO: ${{ github.repository }}
   ZWRT_REPO: https://github.com/fxfall/ZWRT.git
-  ZWRT_BRANCH: master
+  ZWRT_BRANCH: next
 
 jobs:
   poll:
-    name: Check fxfall/ZWRT@master for New Commits
+    name: Check fxfall/ZWRT@next for New Commits
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -42,6 +46,10 @@ jobs:
       - name: Resolve upstream HEAD SHA & build parameters
         id: upstream
         run: |
+          BRANCH="${{ inputs.zwrt_branch }}"
+          [ -n "$BRANCH" ] || BRANCH="${{ vars.AUTO_BUILD_ZWRT_BRANCH }}"
+          [ -n "$BRANCH" ] || BRANCH="${ZWRT_BRANCH:-next}"
+
           TARGET="${{ inputs.target }}"
           [ -n "$TARGET" ] || TARGET="${{ vars.AUTO_BUILD_TARGET }}"
           [ -n "$TARGET" ] || TARGET="all"
@@ -54,17 +62,18 @@ jobs:
             WIFI_DRIVER="mt76"
           fi
 
-          UPSTREAM_SHA="$(git ls-remote "$ZWRT_REPO" "refs/heads/${ZWRT_BRANCH}" | awk 'NR==1 {print $1}')"
+          UPSTREAM_SHA="$(git ls-remote "$ZWRT_REPO" "refs/heads/${BRANCH}" | awk 'NR==1 {print $1}')"
           if ! printf '%s\n' "$UPSTREAM_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "ERROR: Failed to resolve valid 40-char SHA from ${ZWRT_REPO} (${ZWRT_BRANCH}): '${UPSTREAM_SHA}'" >&2
+            echo "ERROR: Failed to resolve valid 40-char SHA from ${ZWRT_REPO} (${BRANCH}): '${UPSTREAM_SHA}'" >&2
             exit 1
           fi
           UPSTREAM_SHORT="${UPSTREAM_SHA:0:8}"
 
-          echo "Upstream ${ZWRT_REPO}@${ZWRT_BRANCH}: ${UPSTREAM_SHA}"
+          echo "Upstream ${ZWRT_REPO}@${BRANCH}: ${UPSTREAM_SHA}"
           echo "Auto-build config: target=${TARGET}, wifi_driver=${WIFI_DRIVER}"
 
           {
+            echo "branch=${BRANCH}"
             echo "sha=${UPSTREAM_SHA}"
             echo "short_sha=${UPSTREAM_SHORT}"
             echo "target=${TARGET}"
@@ -76,7 +85,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/upstream-poll-state
-          key: upstream-poll-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.wifi_driver }}-${{ steps.upstream.outputs.sha }}
+          key: upstream-poll-${{ steps.upstream.outputs.branch }}-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.wifi_driver }}-${{ steps.upstream.outputs.sha }}
 
       - name: Decide whether to trigger build-firmware.yml
         id: decide
@@ -179,13 +188,13 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/upstream-poll-state
-          key: upstream-poll-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.wifi_driver }}-${{ steps.upstream.outputs.sha }}
+          key: upstream-poll-${{ steps.upstream.outputs.branch }}-${{ steps.upstream.outputs.target }}-${{ steps.upstream.outputs.wifi_driver }}-${{ steps.upstream.outputs.sha }}
 
       - name: Write job summary
         if: always()
         run: |
           {
-            echo "### Upstream Poll Summary (\`fxfall/ZWRT@${ZWRT_BRANCH}\`)"
+            echo "### Upstream Poll Summary (\`fxfall/ZWRT@${{ steps.upstream.outputs.branch }}\`)"
             echo "- **Upstream Commit**: [\`${{ steps.upstream.outputs.short_sha }}\`](https://github.com/fxfall/ZWRT/commit/${{ steps.upstream.outputs.sha }})"
             echo "- **Target / Wi-Fi**: \`${{ steps.upstream.outputs.target }}\` / \`${{ steps.upstream.outputs.wifi_driver }}\`"
             echo "- **Triggered Build**: \`${{ steps.decide.outputs.should_trigger }}\`"

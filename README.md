@@ -46,19 +46,19 @@
 1. **预构建 Docker 编译环境（GHCR + `zstd` 分层压缩）**
    - `docker/Dockerfile` 基于 `ubuntu:24.04` 预装全部 OpenWrt / Linux 7.3 / ZWRT 编译依赖（并在镜像构建时做 `gcc`/`clang`/`dtc`/`perl`/`python3` 自检），由 `build-docker-env.yml` 推送至 `ghcr.io/nattsu39/zwrt-build-env:ubuntu24.04`。
    - Runner 先清理宿主机冗余 SDK 释放 ~35 GB 空间，再拉取预构建镜像（约 10–15 秒，省去每个并行 Job 1.5–2.5 分钟的 `apt` 安装与软件源抖动）；容器采用宿主机 `UID:GID` 与相同的 `/workdir/zwrt` 路径挂载，**与预编译工具链缓存 100% 兼容且无 root 权限问题**；若镜像尚未拉通则自动平滑回退到宿主机 `apt` 安装。
-2. **硬件同构分组并行（兼顾速度与严格驱动隔离）**
-   - `target=all` 时自动拆分为最多 **5 个并行 Job**（而非重复编内核，也绝不混编导致驱动污染）：
-     1. `pon-nowifi`：Multi-profile 一次编出 7 款无 Wi-Fi 光猫（含 `zte_f7005mv3`、`zte_f7005tv3`）并发布在线 APK 源；
-     2. `zte_zxslc-sr1010` & `zte_zxslc-sr1010-max`：两款 DSA 路由各自独立构建，严格隔离 PON 驱动与 `sr1010-max` 排除的双槽叠加层；
-     3. `pon-wifi-mt76`：Multi-profile 一次编出 5 款 MT7916 Wi-Fi 6 光猫的开源 `mt76` 固件；
-     4. `zte_g7715v5`：独立构建高通 QCN9224 Wi-Fi 7 (`ath12k`) 光猫，严格隔离 MT7916 无线驱动与无 Wi-Fi 光猫根文件系统。
-3. **工具链单次预构建 + 全局复用**
-   - 所有 15 款机型与多无线驱动共享同一份 `staging_dir/{host,toolchain-*}` 预编译工具链缓存（持久化在 `toolchain-cache` prerelease，~156 MB）。
-   - `ensure-toolchain` 前置步骤保证仅在缓存未命中时构建并上传一次工具链，避免多 Job 重复编译。
-4. **多级增量缓存**
-   - `feeds/`、`dl/`（排除 `dl/go-mod-cache`）、`ccache`（4 GiB + `zstd` + 跨 Scope 回退复用）、OpenWrt Go 缓存（`tmp/go-build` + `dl/go-mod-cache`）。
-5. **精简固件 + GitHub Pages 门户与预置在线 APK 软件源**
-   - `configs/optional-packages.config` 中的扩展包（含 `configs/external-packages.conf` 引入的第三方仓库如 [`Nattsu39/luci-app-aegis`](https://github.com/Nattsu39/luci-app-aegis)）以 `=m` 编译（不预装进固件）并部署至 **https://nattsu39.github.io/ZWRT-builder/**。
+2. **单 Job Per-Device Rootfs 统一构建（全 15 机型严格隔离 + `vermagic` 100% 统一）**
+   - `target=all` 通过 OpenWrt 原生 `CONFIG_TARGET_MULTI_PROFILE=y` + `CONFIG_TARGET_PER_DEVICE_ROOTFS=y` 在 **1 个统一 Job** 中仅编 1 次 Linux 7.3 内核与全量裁剪后 `kmod-*`，再按每款机型的 `DEVICE_PACKAGES` 生成各自独立隔离的 `squashfs-sysupgrade.bin` 与 `initramfs.itb`（路由器绝无 PON 驱动，无 Wi-Fi 光猫绝无 `mt76`/`ath12k`，`sr1010-max` 绝无双槽叠加层，`g7615av5` 的 `zte-fttrd` 也不再混入其他 Wi-Fi 6 机型；`zte_zxslc-sr1010` 双槽版在同 Job 末尾用轻量后置步重链其内嵌 `initramfs.itb`）。
+   - 全部 15 款设备天然共享**完全一致的 `LINUX_VERMAGIC`**，全部兼容同一个 GitHub Pages 在线 APK/kmod 源。
+3. **全量 `CONFIG_ALL_KMODS=y` + 智能硬件裁剪与编译加速**
+   - 全局启用 `CONFIG_ALL_KMODS=y`、`CONFIG_REPRODUCIBLE_DEBUG_INFO=y`，关闭未入包的 `# CONFIG_KERNEL_DEBUG_INFO is not set`（运行时崩溃调用栈仍由 `CONFIG_KALLSYMS` + `CONFIG_FRAME_POINTER` 完整保留），配合 `4 GiB` 共享 `ccache`（`cache_scope=zx279133`）与 `make IGNORE_ERRORS=m`（防止 Linux 7.3 下冷门外置 `=m` 模块阻断构建）。
+   - 通过 `scripts/prune-kmods.py` + `configs/kmod-exclusions.conf` 在 `make defconfig` 后自动裁掉光猫/路由不存在的硬件驱动（声卡、视频/V4L2、CAN、FireWire、IIO、WPAN、PCMCIA、PCIe 服务器网卡以及所有非板卡 PCIe/USB 无线驱动及其孤立大固件），完整保留全部文件系统、USB 存储/有线网卡/串口、网络协议栈/Netfilter/VPN/加密/容器模块与板卡内置 `mt7915e`/`ath12k` 驱动。
+4. **工具链单次预构建 + 全局复用**
+   - 所有 15 款机型共享同一份 `staging_dir/{host,toolchain-*}` 预编译工具链缓存（持久化在 `toolchain-cache` prerelease，~156 MB）。
+   - `ensure-toolchain` 前置步骤保证仅在缓存未命中时构建并上传一次工具链。
+5. **统一增量缓存**
+   - 单一 `zx279133` 缓存作用域共享 `feeds/`、`dl/`（排除 `dl/go-mod-cache`）、`4 GiB` `ccache`（`zstd`）与 OpenWrt Go 缓存（`tmp/go-build` + `dl/go-mod-cache`），单机与全量构建无缝复用缓存，彻底避免多 Scope 互相挤爆 GitHub Actions 10 GB 缓存配额。
+6. **精简固件 + GitHub Pages 门户与预置在线 APK 软件源**
+   - `configs/optional-packages.config` 中的扩展包（含通过 `configs/external-packages.conf` 自定义引入的第三方仓库）以 `=m` 编译（不预装进固件）并部署至 **https://nattsu39.github.io/ZWRT-builder/**。
    - 同时在固件编译阶段通过 `scripts/gen-apk-repo-list.py` 自动将本项目软件源写入固件 `/etc/apk/repositories.d/zwrt-builder.list`（连同签名公钥 `/etc/apk/keys/public-key.pem`）。
    - Pages 首页同时集成：
      - **版本状态卡片**：展示当前编译的 `fxfall/ZWRT` 分支与 Commit SHA、远程 `fxfall/ZWRT@next` 最新 Commit SHA（实时检测是否落后）以及当前 `ZWRT-builder` 工作流 Commit SHA；
@@ -81,14 +81,16 @@
 │   └── Dockerfile           # 预装全部 ZWRT 编译依赖的 Docker 环境定义
 ├── configs/
 │   ├── devices.json             # 全部 15 款 ZWRT 设备元数据与分组注册表
-│   ├── common.config            # 公共 CI 加速选项（DEVEL/CCACHE/AUTOREMOVE/BPF_TOOLCHAIN_HOST）
+│   ├── common.config            # 公共 CI 加速与全量 kmod 选项（ALL_KMODS/CCACHE/AUTOREMOVE/BPF_TOOLCHAIN_HOST）
+│   ├── kmod-exclusions.conf     # CONFIG_ALL_KMODS 硬件无关驱动裁剪规则（保留文件系统/USB有线/网络/VPN/板卡无线）
 │   ├── zte_f7005mv3.config      # 维护者主力机型 F7005MV3 独立种子配置
-│   ├── wifi-mt76.config         # MT7916 开源 mt76 驱动配置片段
+│   ├── wifi-mt76.config         # MT7916 开源 mt76 驱动配置片段（单机模式使用）
 │   ├── external-packages.conf   # 外部第三方 OpenWrt 包仓库清单（注入 package/custom/，保持上游 feeds 锁定缓存）
 │   └── optional-packages.config # 在线 APK 源可选包清单（全部 =m）
 └── scripts/
-    ├── plan-matrix.py            # 解析 target/wifi_driver 并生成隔离编译矩阵
-    ├── gen-config.sh             # 按单机/多机/无线驱动动态拼装有效 .config
+    ├── plan-matrix.py            # 解析 target/wifi_driver 并生成统一 Per-Device Rootfs 构建计划
+    ├── gen-config.sh             # 按单机/多机 Per-Device Rootfs 与无线驱动动态拼装有效 .config
+    ├── prune-kmods.py            # defconfig 后按规则安全裁剪无关 =m kmod 及孤立大固件包
     ├── sync-external-packages.sh # 解析并锁定外部包仓库 SHA、提取有效 OpenWrt 包至 package/custom/
     ├── collect-artifacts.sh      # 调用 pack-firmware.py 打包单设备 .zip 并输出汇总校验
     ├── pack-firmware.py          # 将单设备（或单无线驱动）的 bin/itb/buildinfo 二次打包为单个 .zip
@@ -112,9 +114,9 @@
 ```sh
 apk update
 
-# 示例：按需安装 Aegis 硬件辅助 DNS 去广告或 Prism 插件
-apk add luci-app-aegis
+# 示例：按需安装 Prism 或 Lumen 插件
 apk add luci-app-prism
+apk add luci-app-lumen
 ```
 
 如需手动重置或覆盖软件源列表，可执行：

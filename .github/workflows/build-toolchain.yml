@@ -28,9 +28,9 @@ env:
   BUILD_IMAGE: ghcr.io/nattsu39/zwrt-build-env:ubuntu24.04
   ZWRT_REPO: https://github.com/fxfall/ZWRT.git
   ZWRT_DIR: /workdir/zwrt
-  CCACHE_SLOPPINESS: file_macro,locale,time_macros,pch_defines
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros,pch_defines,random_seed
   CCACHE_COMPILERCHECK: content
-  CCACHE_MAXSIZE: "2G"
+  CCACHE_MAXSIZE: "4G"
   CCACHE_BASEDIR: /workdir/zwrt
 
 jobs:

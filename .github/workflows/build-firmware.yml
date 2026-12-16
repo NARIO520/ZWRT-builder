@@ -72,9 +72,9 @@ env:
   ZWRT_DIR: /workdir/zwrt
   PAGES_URL: https://nattsu39.github.io/ZWRT-builder
   # Note: OpenWrt rules.mk exports CCACHE_NOCOMPRESS=true; actions/cache already compresses with zstd.
-  CCACHE_SLOPPINESS: file_macro,locale,time_macros,pch_defines
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros,pch_defines,random_seed
   CCACHE_COMPILERCHECK: content
-  CCACHE_MAXSIZE: "2G"
+  CCACHE_MAXSIZE: "4G"
   CCACHE_BASEDIR: /workdir/zwrt
 
 jobs:
@@ -340,7 +340,7 @@ jobs:
     needs: [plan, ensure-toolchain]
     if: always() && needs.plan.result == 'success' && (needs.ensure-toolchain.result == 'success' || needs.ensure-toolchain.result == 'skipped')
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -391,7 +391,7 @@ jobs:
             --build-ib "${{ matrix.build_ib }}" \
             --out "$CFG_FILE"
           echo "config_file=${CFG_FILE}" >> "$GITHUB_OUTPUT"
-          echo "config_hash=$(sha256sum "$CFG_FILE" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "config_hash=$(cat "$CFG_FILE" configs/kmod-exclusions.conf | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Restore feeds/ cache
         if: needs.plan.outputs.no_cache != 'true'
@@ -437,6 +437,7 @@ jobs:
           key: dl-${{ matrix.cache_scope }}-${{ steps.cfg.outputs.config_hash }}-${{ needs.plan.outputs.feeds_hash }}-${{ needs.plan.outputs.external_pkgs_hash }}-${{ needs.plan.outputs.kernel_hash }}
           restore-keys: |
             dl-${{ matrix.cache_scope }}-
+            dl-zx279133-
             dl-pon-nowifi-
             dl-zte_f7005mv3-
             dl-toolchain-
@@ -451,6 +452,7 @@ jobs:
           key: ccache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.toolchain_key }}-${{ github.run_id }}
           restore-keys: |
             ccache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.toolchain_key }}-
+            ccache-zx279133-${{ needs.plan.outputs.toolchain_key }}-
             ccache-pon-nowifi-${{ needs.plan.outputs.toolchain_key }}-
             ccache-zte_f7005mv3-${{ needs.plan.outputs.toolchain_key }}-
 
@@ -465,6 +467,7 @@ jobs:
           key: gocache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.feeds_hash }}-${{ github.run_id }}
           restore-keys: |
             gocache-${{ matrix.cache_scope }}-${{ needs.plan.outputs.feeds_hash }}-
+            gocache-zx279133-${{ needs.plan.outputs.feeds_hash }}-
             gocache-pon-nowifi-${{ needs.plan.outputs.feeds_hash }}-
             gocache-zte_f7005mv3-${{ needs.plan.outputs.feeds_hash }}-
             gocache-
@@ -505,9 +508,10 @@ jobs:
             echo "[WARN] APK_SIGNING_KEY secret not set; OpenWrt will generate an ephemeral key."
           fi
 
-      - name: Configure .config, pre-installed APK feed & touch toolchain stamps
+      - name: Configure .config, prune unrelated kmods, pre-install APK feed & touch toolchain stamps
         env:
           CFG_FILE: ${{ steps.cfg.outputs.config_file }}
+          BUILD_MODE: ${{ matrix.mode }}
           WIFI_MODE: ${{ matrix.wifi }}
           APK_REPO: ${{ matrix.apk_repo }}
         run: |
@@ -537,14 +541,27 @@ jobs:
           cp "$CFG_FILE" "$ZWRT_DIR/.config"
           bash scripts/run-in-env.sh "
             make defconfig
+            python3 '${GITHUB_WORKSPACE}/scripts/prune-kmods.py' \
+              --config '${ZWRT_DIR}/.config' \
+              --packageinfo '${ZWRT_DIR}/tmp/.packageinfo' \
+              --rules '${GITHUB_WORKSPACE}/configs/kmod-exclusions.conf' \
+              --keep-config '${GITHUB_WORKSPACE}/configs/optional-packages.config' \
+              --report /tmp/kmod-prune-report.md
+            make defconfig
             make prereq
             bash '${GITHUB_WORKSPACE}/scripts/toolchain-cache.sh' touch '${ZWRT_DIR}'
 
+            grep -q '^CONFIG_ALL_KMODS=y' .config
+            grep -q '^# CONFIG_KERNEL_DEBUG_INFO is not set' .config
+            if [ '${BUILD_MODE}' = 'multi' ]; then
+              grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' .config
+            fi
             if [ '${WIFI_MODE}' = 'mt76' ]; then
-              grep -q '^CONFIG_PACKAGE_kmod-mt7915e=y' .config
-              grep -q '^CONFIG_PACKAGE_kmod-mt7916-firmware=y' .config
-              grep -q '^CONFIG_PACKAGE_zte-wlan-caldata=y' .config
-              echo '[OK] Verified open-source mt76 Wi-Fi driver selection.'
+              grep -Eq '^CONFIG_PACKAGE_kmod-mt7915e=[ym]$' .config
+              grep -Eq '^CONFIG_PACKAGE_kmod-mt7916-firmware=[ym]$' .config
+              grep -Eq '^CONFIG_PACKAGE_wpad-openssl=[ym]$' .config
+              grep -Eq '^CONFIG_PACKAGE_zte-wlan-caldata=[ym]$' .config
+              echo '[OK] Verified open-source mt76 Wi-Fi driver selection (mode=${BUILD_MODE}).'
             fi
           "
 
@@ -591,7 +608,9 @@ jobs:
             if [ -z "${CCACHE_DISABLE+x}" ] && [ -x "$ZWRT_DIR/staging_dir/host/bin/ccache" ]; then
               CCACHE_DIR="$ZWRT_DIR/.ccache" "$ZWRT_DIR/staging_dir/host/bin/ccache" -z || true
             fi
-            make -j$(($(nproc) + 1)) || make -j1 V=s
+            # IGNORE_ERRORS=m keeps all built-in (=y) & kernel failures fatal while preventing
+            # obscure Linux 7.3 out-of-tree =m kmods from aborting the entire firmware build.
+            make IGNORE_ERRORS=m -j$(($(nproc) + 1)) || make IGNORE_ERRORS=m -j1 V=s
           '
 
       - name: Print ccache stats & prepare for saving
@@ -697,6 +716,12 @@ jobs:
           fi
           tar -C "$ZWRT_DIR" -cf /tmp/apk-repo-upload/apk-repo-raw.tar "${ITEMS[@]}"
           printf 'APK_SOURCE_JOB=%s\n' "${{ matrix.id }}" > /tmp/apk-repo-upload/apk-repo-meta.env
+          APK_COUNT="$(find "$ZWRT_DIR/bin/targets/zte/zx279133/packages" "$ZWRT_DIR/bin/packages/aarch64_cortex-a53" -type f -name '*.apk' 2>/dev/null | wc -l)"
+          APK_MB="$(du -sm /tmp/apk-repo-upload/apk-repo-raw.tar | awk '{print $1}')"
+          echo "[OK] Packed ${APK_COUNT} .apk files into apk-repo-raw.tar (~${APK_MB} MiB)."
+          if [ "$APK_MB" -gt 900 ]; then
+            echo "::warning::APK repo archive is ${APK_MB} MiB (>900 MiB), approaching the 1 GiB GitHub Pages limit!"
+          fi
           ls -lh /tmp/apk-repo-upload/
 
       - name: Upload raw APK repository artifact
@@ -706,6 +731,58 @@ jobs:
           name: apk-repo-raw
           path: /tmp/apk-repo-upload/*
           retention-days: 1
+
+      - name: Rebuild embedded initramfs.itb for zte_zxslc-sr1010 (dual-slot)
+        if: matrix.sr1010_embedded_initramfs == true
+        run: |
+          echo "=== Rebuilding embedded initramfs.itb for zte_zxslc-sr1010 (upstream dual-slot lacks with-initrd) ==="
+          TARGET_BIN="$ZWRT_DIR/bin/targets/zte/zx279133"
+          mkdir -p /tmp/main-buildinfo
+          for bi in config.buildinfo feeds.buildinfo version.buildinfo profiles.json; do
+            [ -f "${TARGET_BIN}/${bi}" ] && cp -a "${TARGET_BIN}/${bi}" "/tmp/main-buildinfo/${bi}"
+          done
+          cp "$ZWRT_DIR/.config" /tmp/main-resolved.config
+          echo "Before rebuild:"
+          ls -lh "${TARGET_BIN}"/*zte_zxslc-sr1010* || true
+
+          python3 - "$ZWRT_DIR/.config" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          out = []
+          for line in p.read_text(encoding="utf-8").splitlines():
+              m = re.match(r"^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_([^=]+)=y$", line)
+              if m and m.group(1) != "zte_zxslc-sr1010":
+                  out.append(f"# CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_{m.group(1)} is not set")
+                  continue
+              if line == "CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y":
+                  out.append("# CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE is not set")
+                  continue
+              out.append(line)
+          p.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+
+          # Clear stale separate-initramfs intermediates so make relinks embedded Image-initramfs for sr1010
+          rm -f "$ZWRT_DIR"/build_dir/target-*/linux-zte_zx279133/Image-initramfs* \
+                "$ZWRT_DIR"/build_dir/target-*/linux-zte_zx279133/vmlinux-initramfs* \
+                "$ZWRT_DIR"/build_dir/target-*/linux-zte_zx279133/tmp/*zte_zxslc-sr1010-initramfs* \
+                "${TARGET_BIN}"/*zte_zxslc-sr1010-initramfs.itb
+
+          bash scripts/run-in-env.sh '
+            make defconfig
+            grep -q "^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_zxslc-sr1010=y" .config
+            grep -q "^# CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE is not set" .config
+            make target/linux/install -j$(($(nproc) + 1)) || make target/linux/install -j1 V=s
+          '
+
+          for bi in config.buildinfo feeds.buildinfo version.buildinfo profiles.json; do
+            [ -f "/tmp/main-buildinfo/${bi}" ] && cp -a "/tmp/main-buildinfo/${bi}" "${TARGET_BIN}/${bi}"
+          done
+          cp /tmp/main-resolved.config "$ZWRT_DIR/.config"
+          echo "After rebuild:"
+          ls -lh "${TARGET_BIN}"/*zte_zxslc-sr1010*
+          test -s "$(ls "${TARGET_BIN}"/*zte_zxslc-sr1010-initramfs.itb | head -n1)"
 
       - name: Repackage per-device firmware bundles (.zip) & checksums
         run: |
@@ -741,6 +818,10 @@ jobs:
             echo "- **Go Cache Restored**: \`${{ steps.go-cache-restore.outputs.cache-matched-key != '' }}\`"
             echo "- **Staged Online APK Repo**: \`${{ matrix.apk_repo }}\`"
             echo "- **Pre-configured System APK Feed**: \`${PAGES_URL}/\` (\`/etc/apk/repositories.d/zwrt-builder.list\`)"
+            echo "- **ALL_KMODS Mode**: \`CONFIG_ALL_KMODS=y\` (pruned via \`configs/kmod-exclusions.conf\`, \`CONFIG_KERNEL_DEBUG_INFO\` disabled, \`IGNORE_ERRORS=m\`)"
+            if [ -f /tmp/kmod-prune-report.md ]; then
+              cat /tmp/kmod-prune-report.md
+            fi
             echo ""
             echo "#### Output Files"
             echo '```'

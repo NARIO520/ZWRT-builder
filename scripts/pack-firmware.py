@@ -155,7 +155,9 @@ def main() -> int:
                 print(f"  {item.name}", file=sys.stderr)
             return 1
 
-        suffix = f"-{args.wifi}" if args.wifi == "mt76" else ""
+        dev_meta = by_slug.get(slug, {"slug": slug, "name": slug})
+        dev_wifi = args.wifi if dev_meta.get("wifi", False) else "none"
+        suffix = f"-{dev_wifi}" if dev_wifi == "mt76" else ""
         zip_name = f"zwrt-{slug}{suffix}-{short_sha}.zip"
         zip_path = out_dir / zip_name
 
@@ -163,16 +165,15 @@ def main() -> int:
         inner_sums: list[str] = []
         for src in matched:
             inner_name = src.name
-            if args.wifi == "mt76":
-                inner_name = inner_name.replace(f"{slug}-", f"{slug}-{args.wifi}-", 1)
+            if dev_wifi == "mt76":
+                inner_name = inner_name.replace(f"{slug}-", f"{slug}-{dev_wifi}-", 1)
             inner_entries.append((src, inner_name))
             inner_sums.append(f"{sha256_file(src)}  {inner_name}")
 
-        dev_meta = by_slug.get(slug, {"slug": slug, "name": slug})
         readme_txt = build_readme(
             dev=dev_meta,
             slug=slug,
-            wifi_mode=args.wifi,
+            wifi_mode=dev_wifi,
             zwrt_sha=args.zwrt_sha,
             zwrt_branch=(args.zwrt_branch.strip() or "next"),
             kernel_ver=args.kernel_ver,

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Plan the GitHub Actions build matrix for ZWRT-builder.
 
-Supports:
+With CONFIG_ALL_KMODS=y + CONFIG_TARGET_PER_DEVICE_ROOTFS=y, all 15 ZWRT ZX279133/ZX279132
+boards share one unified kernel/vermagic and compile in a single build job with strict
+per-device rootfs package isolation:
   - Single device slug (e.g. zte_f7005mv3, zte_g7615av5, zte_zxslc-sr1010, ...)
-  - Hardware-isolated batch groups: pon-nowifi, pon-wifi, routers
+  - Batch groups: pon-nowifi, pon-wifi, routers
   - Full build across all ZWRT devices: all
 
-MT7916 Wi-Fi 6 devices use open-source `mt76` (or `none` if omitted).
-Built-in Wi-Fi 7 devices (e.g. `zte_g7715v5` with `ath12k`) and non-Wi-Fi devices always use `wifi=none`
-(so neither MT7916 driver fragment is appended).
+All targets share `cache_scope="zx279133"` so single-device and full builds reuse the same
+warm 4 GiB ccache and dl/ cache and emit an identical LINUX_VERMAGIC.
 """
 
 import argparse
@@ -16,6 +17,8 @@ import json
 import os
 import sys
 from pathlib import Path
+
+SR1010_DUALSLOT_SLUG = "zte_zxslc-sr1010"
 
 
 def parse_bool(val: str) -> bool:
@@ -40,8 +43,7 @@ def main() -> int:
     wifi_driver = args.wifi_driver
     target = args.target.strip()
 
-    wifi_modes = [wifi_driver]
-
+    all_slugs = [d["slug"] for d in devices]
     pon_nowifi = [d["slug"] for d in devices if d["group"] == "pon-nowifi"]
     pon_wifi = [d["slug"] for d in devices if d["group"] == "pon-wifi"]
     pon_wifi_ath12k = [d["slug"] for d in devices if d["group"] == "pon-wifi-ath12k"]
@@ -56,9 +58,13 @@ def main() -> int:
         mode: str,
         profiles: list[str],
         wifi: str,
-        cache_scope: str,
+        cache_scope: str = "zx279133",
         apk_repo: bool = False,
     ) -> None:
+        # Upstream zte_zxslc-sr1010 uses embedded initramfs (no `with-initrd` in FIT recipe).
+        # In multi-profile SEPARATE_INITRAMFS builds, rebuild sr1010's initramfs.itb in a quick
+        # post-step inside the same job after all packages and the APK repo are staged.
+        sr1010_embedded = mode == "multi" and SR1010_DUALSLOT_SLUG in profiles
         jobs.append(
             {
                 "id": job_id,
@@ -69,52 +75,20 @@ def main() -> int:
                 "cache_scope": cache_scope,
                 "apk_repo": apk_repo,
                 "build_ib": build_ib,
+                "sr1010_embedded_initramfs": sr1010_embedded,
             }
         )
 
     if target == "all":
+        tag = "mt76 开源" if wifi_driver == "mt76" else "no-wifi"
         add_job(
-            job_id="pon-nowifi",
-            label=f"PON ONUs without Wi-Fi ({len(pon_nowifi)} boards, incl. F7005MV3)",
+            job_id="all",
+            label=f"All {len(all_slugs)} ZWRT Devices (Per-Device Rootfs, Wi-Fi 6: {tag})",
             mode="multi",
-            profiles=pon_nowifi,
-            wifi="none",
-            cache_scope="pon-nowifi",
+            profiles=all_slugs,
+            wifi=wifi_driver,
             apk_repo=want_apk,
         )
-        for rslug in router_dualslot + router_ubi:
-            add_job(
-                job_id=rslug,
-                label=f"Router {by_slug[rslug]['name']} [untested]",
-                mode="single",
-                profiles=[rslug],
-                wifi="none",
-                cache_scope=rslug,
-                apk_repo=False,
-            )
-        for wm in wifi_modes:
-            tag = "mt76 开源" if wm == "mt76" else "no-wifi"
-            add_job(
-                job_id=f"pon-wifi-{wm}",
-                label=f"PON ONUs with Wi-Fi 6 - {tag} ({len(pon_wifi)} boards) [untested]",
-                mode="multi",
-                profiles=pon_wifi,
-                wifi=wm,
-                cache_scope=f"pon-wifi-{wm}",
-                apk_repo=False,
-            )
-        for wslug in pon_wifi_ath12k:
-            dev = by_slug[wslug]
-            builtin = dev.get("wifi_builtin", "ath12k")
-            add_job(
-                job_id=wslug,
-                label=f"{dev['name']} ({builtin} 内置) [untested]",
-                mode="single",
-                profiles=[wslug],
-                wifi="none",
-                cache_scope=wslug,
-                apk_repo=False,
-            )
     elif target == "pon-nowifi":
         add_job(
             job_id="pon-nowifi",
@@ -122,67 +96,42 @@ def main() -> int:
             mode="multi",
             profiles=pon_nowifi,
             wifi="none",
-            cache_scope="pon-nowifi",
             apk_repo=want_apk,
         )
     elif target == "routers":
-        for idx, rslug in enumerate(router_dualslot + router_ubi):
-            add_job(
-                job_id=rslug,
-                label=f"Router {by_slug[rslug]['name']} [untested]",
-                mode="single",
-                profiles=[rslug],
-                wifi="none",
-                cache_scope=rslug,
-                apk_repo=(want_apk and idx == 0),
-            )
+        routers = router_dualslot + router_ubi
+        add_job(
+            job_id="routers",
+            label=f"ZTE SR1010 DSA Routers ({len(routers)} boards, Per-Device Rootfs) [untested]",
+            mode="multi",
+            profiles=routers,
+            wifi="none",
+            apk_repo=want_apk,
+        )
     elif target == "pon-wifi":
-        apk_assigned = False
-        for wm in wifi_modes:
-            can_apk = want_apk and not apk_assigned
-            if can_apk:
-                apk_assigned = True
-            tag = "mt76 开源" if wm == "mt76" else "no-wifi"
-            add_job(
-                job_id=f"pon-wifi-{wm}",
-                label=f"PON ONUs with Wi-Fi 6 - {tag} ({len(pon_wifi)} boards) [untested]",
-                mode="multi",
-                profiles=pon_wifi,
-                wifi=wm,
-                cache_scope=f"pon-wifi-{wm}",
-                apk_repo=can_apk,
-            )
-        for wslug in pon_wifi_ath12k:
-            dev = by_slug[wslug]
-            builtin = dev.get("wifi_builtin", "ath12k")
-            add_job(
-                job_id=wslug,
-                label=f"{dev['name']} ({builtin} 内置) [untested]",
-                mode="single",
-                profiles=[wslug],
-                wifi="none",
-                cache_scope=wslug,
-                apk_repo=False,
-            )
+        wifi_boards = pon_wifi + pon_wifi_ath12k
+        tag = "mt76 开源" if wifi_driver == "mt76" else "no-wifi"
+        add_job(
+            job_id="pon-wifi",
+            label=f"PON ONUs with Wi-Fi 6/7 ({len(wifi_boards)} boards, MT7916: {tag}) [untested]",
+            mode="multi",
+            profiles=wifi_boards,
+            wifi=wifi_driver,
+            apk_repo=want_apk,
+        )
     elif target in by_slug:
         dev = by_slug[target]
         if dev["wifi"]:
-            apk_assigned = False
-            for wm in wifi_modes:
-                can_apk = want_apk and not apk_assigned
-                if can_apk:
-                    apk_assigned = True
-                tag = "mt76 开源" if wm == "mt76" else "no-wifi"
-                jid = f"{target}-{wm}" if wm != "none" else target
-                add_job(
-                    job_id=jid,
-                    label=f"{dev['name']} ({tag}) [untested]",
-                    mode="single",
-                    profiles=[target],
-                    wifi=wm,
-                    cache_scope=jid,
-                    apk_repo=can_apk,
-                )
+            tag = "mt76 开源" if wifi_driver == "mt76" else "no-wifi"
+            jid = f"{target}-{wifi_driver}" if wifi_driver != "none" else target
+            add_job(
+                job_id=jid,
+                label=f"{dev['name']} ({tag}) [untested]",
+                mode="single",
+                profiles=[target],
+                wifi=wifi_driver,
+                apk_repo=want_apk,
+            )
         else:
             tested_tag = "" if dev["tested_by_maintainer"] else " [untested]"
             builtin = dev.get("wifi_builtin")
@@ -193,7 +142,6 @@ def main() -> int:
                 mode="single",
                 profiles=[target],
                 wifi="none",
-                cache_scope=target,
                 apk_repo=want_apk,
             )
     else:
@@ -209,7 +157,11 @@ def main() -> int:
     print(f"Wi-Fi driver: {wifi_driver}")
     print(f"Jobs ({len(jobs)}):")
     for j in jobs:
-        print(f"  - {j['id']:24s} | mode={j['mode']:6s} | wifi={j['wifi']:6s} | apk_repo={str(j['apk_repo']):5s} | profiles={j['profiles']}")
+        print(
+            f"  - {j['id']:24s} | mode={j['mode']:6s} | wifi={j['wifi']:6s} | "
+            f"apk_repo={str(j['apk_repo']):5s} | sr1010_initrd={str(j['sr1010_embedded_initramfs']):5s} | "
+            f"profiles={j['profiles']}"
+        )
     print(f"Deploy Pages: {deploy_pages}")
 
     gh_out = os.environ.get("GITHUB_OUTPUT")

@@ -612,7 +612,7 @@ wget -qO /etc/apk/repositories.d/zwrt-builder.list {esc(base_url)}/zwrt-builder.
   </h2>
 
   <div class="toolbar">
-    <input id="pkg-search" type="search" placeholder="搜索包名或路径（按 / 聚焦，如 aegis、prism、kmod-fs、ddns）..." autocomplete="off">
+    <input id="pkg-search" type="search" placeholder="搜索包名或路径（按 / 聚焦，如 prism、lumen、kmod-fs、ddns）..." autocomplete="off">
     <button class="btn btn-sm" id="btn-expand-all" type="button">展开全部</button>
     <button class="btn btn-sm" id="btn-collapse-all" type="button">折叠全部</button>
     <label class="muted" style="display:inline-flex;align-items:center;gap:.3rem;cursor:pointer">

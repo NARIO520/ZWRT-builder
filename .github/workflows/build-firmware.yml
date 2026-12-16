@@ -26,6 +26,8 @@ on:
           - skyworth_sk-d849n-cu
           - zte_f7615uv3b
           - zte_g7615v2
+          - zte_f7615mv30
+          - zte_f7615mv3
           - zte_g7715v5
       wifi_driver:
         description: "Wi-Fi driver for MT7916 Wi-Fi boards (ignored for non-Wi-Fi boards)"
@@ -868,7 +870,7 @@ jobs:
             echo ""
             echo "> [!WARNING]"
             echo "> **实机测试声明**：维护者本人**仅持有并实机测试过 \`ZTE ZXHN F7005MV3\` (\`zte_f7005mv3\`)** 一款设备。"
-            echo "> 其余 14 款 ZWRT 机型（含 SR1010 路由、其他无 Wi-Fi 光猫、5 款 MT7916 Wi-Fi 6 光猫的开源 \`mt76\` 固件及 G7715V5 Wi-Fi 7 光猫的内置 \`ath12k\` 固件）均基于上游配置自动云编译产出，**维护者无对应真机、未经实机验证**。刷机前请务必备份原厂关键分区并确认 TTL 救砖方案。"
+            echo "> 其余 16 款 ZWRT 机型（含 SR1010 路由、其他无 Wi-Fi 光猫、7 款 MT7916 Wi-Fi 6 光猫的开源 \`mt76\` 固件及 G7715V5 Wi-Fi 7 光猫的内置 \`ath12k\` 固件）均基于上游配置自动云编译产出，**维护者无对应真机、未经实机验证**。刷机前请务必备份原厂关键分区并确认 TTL 救砖方案。"
             echo ""
             echo "- **Target**: \`${TARGET}\` (Wi-Fi driver mode: \`${WIFI_DRIVER}\`, parallel build jobs: \`${{ needs.plan.outputs.job_count }}\`)"
             echo "- **Upstream ZWRT**: [fxfall/ZWRT@${{ needs.plan.outputs.zwrt_branch }} (${{ needs.plan.outputs.zwrt_short_sha }})](https://github.com/fxfall/ZWRT/commit/${{ needs.plan.outputs.zwrt_sha }})"
@@ -878,12 +880,12 @@ jobs:
             echo ""
             echo "### 固件整合包说明（单设备 / 单无线类型仅提供一个 .zip）"
             echo "- 每个设备（或无线驱动变体）已二次打包为单个 \`.zip\` 文件，解压后包含："
-            echo "  - \`*-squashfs-sysupgrade.bin\`（正式持久化/日常升级包；\`zte_g7615\` / \`zte_g7715v5\` 除外）"
+            echo "  - \`*-squashfs-sysupgrade.bin\`（正式持久化/日常升级包；\`zte_f7615mv3\` 除外）"
             echo "  - \`*-initramfs.itb\`（首次 TTL/TFTP 内存引导/救砖包）"
             echo "  - \`sha256sums.txt\`、\`README.txt\` 与 \`buildinfo/\`"
             echo "- \`zwrt-<profile>-mt76-<sha>.zip\`：采用开源主线 \`mac80211\` / \`mt76\` 驱动（\`kmod-mt7915e\` + \`kmod-mt7916-firmware\` + \`wpad-openssl\` + \`zte-wlan-caldata\`）。"
             echo "- \`zwrt-zte_g7715v5-<sha>.zip\`：采用高通 QCN9224 Wi-Fi 7 开源 \`ath12k\` 驱动（上游板型内置 \`kmod-ath12k\` + \`ath12k-firmware-qcn9274\` + \`wpad-openssl\`）。"
-            echo "- \`zte_g7615\` 与 \`zte_g7715v5\` 因上游暂缓 \`sysupgrade.bin\` 生成，其整合包内仅含 \`initramfs.itb\` 内存引导镜像。"
+            echo "- \`zte_f7615mv3\` 因上游首阶段暂缓 \`sysupgrade.bin\` 生成，其整合包内仅含 \`initramfs.itb\` 内存引导镜像。"
             if [ "$DEPLOY_PAGES" = "true" ]; then
               echo ""
               echo "### 在线 APK 软件源（编译时已预置）"

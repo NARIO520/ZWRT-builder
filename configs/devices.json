@@ -39,7 +39,7 @@
       "wifi": false,
       "has_sysupgrade": true,
       "tested_by_maintainer": false,
-      "note": "维护者无此真机，未实测（zxboot 32M FIT conf@00180491 + 211M UBI）"
+      "note": "维护者无此真机，未实测（zxboot 32M FIT 多 SOFT VID 节点 + 211M UBI）"
     },
     {
       "slug": "skyworth_sk-d840n",
@@ -93,13 +93,13 @@
     },
     {
       "slug": "zte_g7615",
-      "name": "ZTE ZXHN G7615 (ZX279132, 仅 initramfs)",
+      "name": "ZTE ZXHN G7615 (ZX279132)",
       "category": "pon-wifi",
       "group": "pon-wifi",
       "wifi": true,
-      "has_sysupgrade": false,
+      "has_sysupgrade": true,
       "tested_by_maintainer": false,
-      "note": "维护者无此真机且上游暂缓 sysupgrade.bin，仅产出 initramfs.itb（开源 mt76 驱动）"
+      "note": "维护者无此真机，未实测（ZX279132 四核，Syzygy U-Boot 12M 64-bit FIT + 双 UBI 持久化，MT7916 Wi-Fi 6 开源 mt76 + EasyMesh）"
     },
     {
       "slug": "zte_g7615av5",
@@ -109,7 +109,7 @@
       "wifi": true,
       "has_sysupgrade": true,
       "tested_by_maintainer": false,
-      "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6，开源 mt76 驱动，ZX279201 2.5G 伴随桥，暂不含 FTTR mini-OLT）"
+      "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6 开源 mt76，ZX279201 2.5G 伴随桥，内置 FTTR 与 EasyMesh）"
     },
     {
       "slug": "skyworth_sk-d849n-cu",
@@ -142,15 +142,35 @@
       "note": "维护者无此真机，未实测（MT7916 Wi-Fi 6，开源 mt76 驱动，ZX279201 2.5G 伴随桥，暂不含 FTTR mini-OLT）"
     },
     {
+      "slug": "zte_f7615mv30",
+      "name": "ZTE ZXHN F7615MV30 (中国移动 FTTH Wi-Fi 6)",
+      "category": "pon-wifi",
+      "group": "pon-wifi",
+      "wifi": true,
+      "has_sysupgrade": true,
+      "tested_by_maintainer": false,
+      "note": "维护者无此真机，未实测（vid=83，16M kernel + 217M UBI，MT7916 Wi-Fi 6 开源 mt76，无语音口）"
+    },
+    {
+      "slug": "zte_f7615mv3",
+      "name": "ZTE ZXHN F7615MV3 (中国移动 Wi-Fi 6, 仅 initramfs)",
+      "category": "pon-wifi",
+      "group": "pon-wifi",
+      "wifi": true,
+      "has_sysupgrade": false,
+      "tested_by_maintainer": false,
+      "note": "维护者无此真机且上游首阶段仅产出 initramfs.itb（vid=29，MT7916 Wi-Fi 6 开源 mt76，全闪存只读保护）"
+    },
+    {
       "slug": "zte_g7715v5",
-      "name": "ZTE ZXHN G7715V5 (中国移动 FTTR Wi-Fi 7, 仅 initramfs)",
+      "name": "ZTE ZXHN G7715V5 (中国移动 FTTR Wi-Fi 7)",
       "category": "pon-wifi",
       "group": "pon-wifi-ath12k",
       "wifi": false,
       "wifi_builtin": "ath12k",
-      "has_sysupgrade": false,
+      "has_sysupgrade": true,
       "tested_by_maintainer": false,
-      "note": "维护者无此真机且上游首阶段仅产出 initramfs.itb（QCN9224 Wi-Fi 7，内置开源 ath12k 驱动，全闪存只读保护）"
+      "note": "维护者无此真机，未实测（QCN9224 Wi-Fi 7 内置开源 ath12k，ZX279201 2.5G 伴随桥，16M kernel + 217M UBI + 双 USB）"
     }
   ]
 }

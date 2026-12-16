@@ -388,8 +388,9 @@ def render_index_html(meta: dict[str, Any], feeds: list[dict[str, Any]], base_ur
     run_url = meta.get("run_url") or f"https://github.com/{builder_repo}/actions"
     run_id = meta.get("run_id") or "-"
 
-    device_count = meta.get("device_count", 15)
+    device_count = meta.get("device_count", 17)
     untested_count = meta.get("untested_device_count", max(device_count - 1, 0))
+    mt76_count = meta.get("mt76_device_count", 7)
     initial_meta_json = json.dumps(meta, ensure_ascii=False).replace("</", "<\\/")
 
     return f"""<!DOCTYPE html>
@@ -496,7 +497,7 @@ def render_index_html(meta: dict[str, Any], feeds: list[dict[str, Any]], base_ur
 
   <div class="notice">
     <strong>维护者实机持有声明：</strong>维护者本人<strong>仅持有并实机测试过 <code>ZTE ZXHN F7005MV3</code> (<code>zte_f7005mv3</code>)</strong> 一款设备。
-    本仓库同时提供其余 {untested_count} 款 ZWRT 机型（含 SR1010 路由、其他无 Wi-Fi 光猫、5 款 MT7916 Wi-Fi 6 光猫的开源 <code>mt76</code> 驱动固件，以及 G7715V5 Wi-Fi 7 光猫的内置 <code>ath12k</code> 驱动固件），均为基于上游配置的自动云编译构建，<strong>维护者无对应真机且未经实机验证</strong>。刷机前请务必备份原厂闪存/校准分区并确认 TTL 救砖方案。
+    本仓库同时提供其余 {untested_count} 款 ZWRT 机型（含 SR1010 路由、其他无 Wi-Fi 光猫、{mt76_count} 款 MT7916 Wi-Fi 6 光猫的开源 <code>mt76</code> 驱动固件，以及 G7715V5 Wi-Fi 7 光猫的内置 <code>ath12k</code> 驱动固件），均为基于上游配置的自动云编译构建，<strong>维护者无对应真机且未经实机验证</strong>。刷机前请务必备份原厂闪存/校准分区并确认 TTL 救砖方案。
   </div>
 
   <!-- 1. Build & Remote Commit SHA Cards -->
@@ -1033,6 +1034,7 @@ def main() -> int:
         "kernel_version": args.kernel_ver,
         "device_count": len(devices),
         "untested_device_count": sum(1 for d in devices if not d.get("tested_by_maintainer")),
+        "mt76_device_count": sum(1 for d in devices if d.get("wifi")),
         "built_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "built_at_display": now.strftime("%Y-%m-%d %H:%M UTC"),
     }

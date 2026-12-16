@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plan the GitHub Actions build matrix for ZWRT-builder.
 
-With CONFIG_ALL_KMODS=y + CONFIG_TARGET_PER_DEVICE_ROOTFS=y, all 15 ZWRT ZX279133/ZX279132
+With CONFIG_ALL_KMODS=y + CONFIG_TARGET_PER_DEVICE_ROOTFS=y, all 17 ZWRT ZX279133/ZX279132
 boards share one unified kernel/vermagic and compile in a single build job with strict
 per-device rootfs package isolation:
   - Single device slug (e.g. zte_f7005mv3, zte_g7615av5, zte_zxslc-sr1010, ...)

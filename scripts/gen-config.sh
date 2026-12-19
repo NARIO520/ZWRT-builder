@@ -136,4 +136,4 @@ HAS_MT76_BOARD="false"
 } > "$OUT_FILE"
 
 echo "=== Generated effective .config ($OUT_FILE) ==="
-grep -E '^(CONFIG_|# CONFIG_KERNEL_DEBUG_INFO is not set)' "$OUT_FILE"
+grep -E '^(CONFIG_|# CONFIG_[^ ]+ is not set)' "$OUT_FILE"

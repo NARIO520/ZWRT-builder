@@ -555,6 +555,8 @@ jobs:
 
             grep -q '^CONFIG_ALL_KMODS=y' .config
             grep -q '^# CONFIG_KERNEL_DEBUG_INFO is not set' .config
+            grep -q '^CONFIG_PACKAGE_firewall4=y' .config
+            ! grep -Eq '^CONFIG_PACKAGE_firewall=[ym]$' .config
             if [ '${BUILD_MODE}' = 'multi' ]; then
               grep -q '^CONFIG_TARGET_PER_DEVICE_ROOTFS=y' .config
             fi

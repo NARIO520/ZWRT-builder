@@ -372,6 +372,9 @@ jobs:
           git -C "$ZWRT_DIR" fetch --depth=1 origin "$ZWRT_SHA"
           git -C "$ZWRT_DIR" checkout FETCH_HEAD
 
+      - name: Apply upstream compatibility patches
+        run: python3 scripts/patch-upstream.py "$ZWRT_DIR"
+
       - name: Sync external OpenWrt packages
         env:
           EXTERNAL_PKGS_LOCK: ${{ needs.plan.outputs.external_pkgs_lock }}

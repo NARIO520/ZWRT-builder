@@ -1,0 +1,137 @@
+name: 缓存保活
+
+# GitHub Actions 缓存 7 天无访问会被自动回收。本 workflow 每 3 天把最新的
+# dl 周缓存与 ccache 滚动缓存真恢复一次，刷新其最后访问时间，避免长时间不构建
+# （或连续失败）后缓存全部过期，导致下一轮重新下载源码包 / 全量重编。
+# 注意：必须真恢复（不能 lookup-only），否则不会刷新访问时间。
+
+on:
+  schedule:
+    # 每 3 天北京时间 00:07；分钟不写 0，避开整点 Actions 排队高峰（与 build-firmware.yml 一致）
+    - cron: '7 0 */3 * *'
+      timezone: "Asia/Shanghai"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只列出待保活的缓存，不实际恢复'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: cache-keepalive-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  enum:
+    name: 枚举最新缓存
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      keys: ${{ steps.pick.outputs.keys }}
+      count: ${{ steps.pick.outputs.count }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: 选出 dl / ccache 每族最新一份
+        id: pick
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp)
+          gh cache list -R "$GH_REPO" --limit 1000 --json key,createdAt,sizeInBytes > "$tmp" 2>/dev/null || echo '[]' > "$tmp"
+
+          echo "[i] 当前缓存列表（按创建时间倒序，最多显示 30 条）："
+          jq -r '.[] | "\(.createdAt)\t\(.sizeInBytes)\t\(.key)"' "$tmp" | sort -r | head -30 || true
+
+          # 每族各取 createdAt 最新的一条：dl 周缓存 + ccache 滚动缓存
+          keys=$(jq -c '
+            def latest($re): map(select(.key | test($re))) | sort_by(.createdAt) | reverse | .[0].key;
+            [ latest("^zwrt-dl-.+-[0-9]{6}$"), latest("^zwrt-ccache-[0-9]+-[0-9]+$") ]
+            | map(select(. != null))
+          ' "$tmp")
+          cnt=$(printf '%s' "$keys" | jq 'length')
+          # 空数组无法展开成 matrix，用占位 key，配合 count 判断跳过 touch
+          if [ "$cnt" -eq 0 ]; then keys='["__none__"]'; fi
+          echo "keys=${keys}" >> "$GITHUB_OUTPUT"
+          echo "count=${cnt}" >> "$GITHUB_OUTPUT"
+          echo "[i] 待保活 ${cnt} 份：${keys}"
+
+  touch:
+    name: 保活 ${{ matrix.key }}
+    needs: enum
+    if: ${{ needs.enum.outputs.count != '0' && github.event.inputs.dry_run != 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        key: ${{ fromJson(needs.enum.outputs.keys) }}
+    steps:
+      # 缓存保存时用的是绝对路径 /mnt/wrt/repo/...，恢复时路径必须一致且父目录可写
+      - name: 准备缓存目录
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/wrt/repo/dl /mnt/wrt/repo/.ccache
+          sudo chown -R "$USER":"$USER" /mnt/wrt
+          df -h /mnt
+
+      - name: 恢复缓存以刷新访问时间
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /mnt/wrt/repo/dl
+            /mnt/wrt/repo/.ccache
+          key: ${{ matrix.key }}
+
+      - name: 报告结果
+        run: |
+          set -uo pipefail
+          echo "key: ${{ matrix.key }}"
+          echo "cache-hit: ${{ steps.restore.outputs.cache-hit }}"
+          du -sh /mnt/wrt/repo/dl /mnt/wrt/repo/.ccache 2>/dev/null || true
+
+  verify:
+    name: 缓存总览
+    needs: [enum, touch]
+    if: always()
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TOUCHED: ${{ needs.enum.outputs.count }}
+    steps:
+      - name: 汇总缓存与配额
+        run: |
+          set -uo pipefail
+          tmp=$(mktemp)
+          gh cache list -R "$GH_REPO" --limit 1000 --json key,createdAt,lastAccessedAt,sizeInBytes > "$tmp" 2>/dev/null \
+            || gh cache list -R "$GH_REPO" --limit 1000 --json key,createdAt,sizeInBytes > "$tmp" 2>/dev/null \
+            || echo '[]' > "$tmp"
+
+          total=$(jq '[.[].sizeInBytes] | add // 0' "$tmp")
+          used_mb=$(( total / 1048576 ))
+          echo "[i] 缓存 ${total} 字节，约 ${used_mb} MiB / 10240 MiB（仓库缓存上限 10 GB）"
+          echo "[i] 本次保活 ${TOUCHED:-0} 份；事件：${GITHUB_EVENT_NAME}"
+
+          jq -r '.[] | "\(.createdAt)\t\(.lastAccessedAt // "-")\t\((.sizeInBytes / 1048576 | floor))M\t\(.key)"' "$tmp" \
+            | sort -r | head -50 || true
+
+          {
+            echo "## 缓存保活报告"
+            echo
+            echo "- 触发事件：\`${GITHUB_EVENT_NAME}\`"
+            echo "- 待保活：${TOUCHED:-0} 份"
+            echo "- 已用配额：约 ${used_mb} MiB / 10240 MiB（10 GB）"
+            echo
+            echo '| createdAt | lastAccessedAt | 大小 | key |'
+            echo '| --- | --- | --- | --- |'
+            jq -r '.[] | "| \(.createdAt) | \(.lastAccessedAt // "-") | \(.sizeInBytes / 1048576 | floor) MiB | `\(.key)` |"' "$tmp" | sort -r | head -50 || true
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

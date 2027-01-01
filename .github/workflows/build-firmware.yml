@@ -1,0 +1,1897 @@
+name: Build Firmware
+
+on:
+  # 定时自动编译：每天一次（北京时间 03:07）
+  #   timezone 用 IANA 时区名，cron 按该时区解释（GitHub 已支持，不要再换算成 UTC）
+  #   分钟故意不写 0：整点是 schedule 最拥堵的时刻，容易被延迟甚至直接丢弃
+  # 改间隔只动下面 schedule 块：
+  #   每天 03:07        '7 3 * * *'
+  #   每 3 天           '7 3 */3 * *'
+  #   每周一 03:07      '7 3 * * 1'
+  # 定时跑时用的是下面「默认被选中」的四台机型
+  schedule:
+    - cron: '7 3 * * *'
+      timezone: "Asia/Shanghai"
+  workflow_dispatch:
+    inputs:
+      # ---------- 仅编译这四台机型 ----------
+      dev_star_sg350h:
+        description: 'SG350H'
+        type: boolean
+        default: true
+      dev_zte_f7005mv3:
+        description: 'F7005MV3'
+        type: boolean
+        default: true
+      dev_zte_g7615:
+        description: 'G7615'
+        type: boolean
+        default: true
+      dev_zte_g7615av5:
+        description: 'G7615AV5'
+        type: boolean
+        default: true
+      # ---------- 开关 ----------
+      release:
+        description: '编译成功后创建 Release 并更新在线软件源'
+        required: false
+        type: boolean
+        default: true
+      check_only:
+        description: '只验证配置，不编译'
+        required: false
+        type: boolean
+        default: false
+      publish_run_id:
+        description: '仅重新发布在线软件源：复用指定 run 的软件包产物（如 50502544704）；留空为正常编译'
+        required: false
+        type: string
+        default: ''
+      upstream_ref:
+        description: '上游 ref（留空用 vars.UPSTREAM_REF 或 master）'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  actions: write
+
+# 同一仓库同时只允许一个编译流程：后来的触发排队等待，不中断正在进行的构建
+# 避免共享 dl/ccache 缓存、Release 发布与 GitHub Pages 部署互相冲突
+concurrency:
+  group: zwrt-build-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  # 先把勾选的机型汇总成一个矩阵
+  #   定时触发（inputs 全空）→ 回落到默认四台
+  #   手动触发但一个都没勾 → 直接报错，不再偷偷编默认四台
+  prepare:
+    name: 汇总机型
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      devices: ${{ steps.pick.outputs.devices }}
+      count: ${{ steps.pick.outputs.count }}
+      stamp: ${{ steps.pick.outputs.stamp }}
+    steps:
+      - id: pick
+        name: 汇总
+        env:
+          EVENT: ${{ github.event_name }}
+          D1: ${{ inputs.dev_star_sg350h }}
+          D2: ${{ inputs.dev_zte_f7005mv3 }}
+          D3: ${{ inputs.dev_zte_g7615 }}
+          D4: ${{ inputs.dev_zte_g7615av5 }}
+        run: |
+          set -euo pipefail
+          list=""
+          [ "$D1" = "true" ] && list="$list star_sg350h"
+          [ "$D2" = "true" ] && list="$list zte_f7005mv3"
+          [ "$D3" = "true" ] && list="$list zte_g7615"
+          [ "$D4" = "true" ] && list="$list zte_g7615av5"
+
+          # 回落只对定时触发生效：手动触发全不勾是「没想好」，不是「要默认四台」
+          if [ -z "${list// /}" ]; then
+            if [ "$EVENT" = "schedule" ]; then
+              list="star_sg350h zte_f7005mv3 zte_g7615 zte_g7615av5"
+              echo "[i] 定时触发，使用默认四台"
+            else
+              echo "::error::一个机型都没勾。手动触发必须至少选一台（定时触发才会自动用默认四台）"
+              exit 1
+            fi
+          fi
+
+          json=$(python3 -c 'import sys,json; print(json.dumps(sys.argv[1:]))' $list)
+          cnt=$(echo "$list" | wc -w)
+          echo "选中机型：$list"
+          # 时间戳只取一次：各机型文件名、固件版本、合并 Release tag 共用
+          STAMP=$(TZ=Asia/Shanghai date +%y%m%d-%H%M)
+          echo "构建时间戳：$STAMP"
+          echo "devices=$json" >> "$GITHUB_OUTPUT"
+          echo "count=$cnt" >> "$GITHUB_OUTPUT"
+          echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.device }}
+    needs: prepare
+    # 保险：机型列表为空时不跑（prepare 已在手动全不勾时 exit 1）
+    # publish_run_id 非空表示只重新发布在线软件源，跳过所有编译
+    if: ${{ needs.prepare.outputs.count != '0' && !inputs.publish_run_id }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    concurrency:
+      group: build-${{ github.workflow }}-${{ matrix.device }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        device: ${{ fromJson(needs.prepare.outputs.devices) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      STAMP: ${{ needs.prepare.outputs.stamp }}
+      BUILD_DIR: /mnt/wrt
+      TZ: Asia/Shanghai
+      UPSTREAM_REPO: fxfall/ZWRT
+      UPSTREAM_REF: ${{ inputs.upstream_ref || vars.UPSTREAM_REF || 'master' }}
+      # ccache 加速：按内容校验编译器，避免每次 runner 重建工具链导致 mtime 变化使缓存失效
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - name: 准备 /mnt 编译盘
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$BUILD_DIR"
+          sudo chown -R "$USER:$USER" "$BUILD_DIR"
+          df -h / /mnt
+
+      # 可选保险：根分区只有 14G 的 runner 上先腾空预装 SDK。
+      # 不要动 /opt/hostedtoolcache —— 后面 upload-artifact 的 node 在那里。
+      - name: 清理预装 SDK（可选）
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/local/.ghcup /usr/share/swift || true
+          df -h /
+
+      - name: 安装编译依赖
+        if: ${{ !inputs.check_only }}
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -e
+          sudo apt-get -yqq update
+          # 上游环境脚本走网络，偶发抖动不应让整次构建在起跑线失败
+          env_ok=0
+          for attempt in 1 2 3; do
+            if sudo bash -c 'bash <(curl -fsSL https://build-scripts.immortalwrt.org/init_build_environment.sh)'; then
+              env_ok=1; break
+            fi
+            echo "::warning::init_build_environment.sh 第 $attempt 次失败，10 秒后重试"
+            sleep 10
+          done
+          [ "$env_ok" -eq 1 ] || { echo "::error::初始化编译环境连续 3 次失败"; exit 1; }
+          sudo apt-get -yqq install ccache dos2unix file zstd
+          sudo timedatectl set-timezone Asia/Shanghai
+
+      - name: 检出构建配置仓库
+        uses: actions/checkout@v4
+        with:
+          path: cfg
+          fetch-depth: 1
+
+      - name: 拉取上游源码到 /mnt
+        id: upstream
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR/repo"
+          echo "[i] 上游: ${UPSTREAM_REPO} @ ${UPSTREAM_REF}"
+          # 部分克隆：不下载历史 blob，只拉提交树，checkout 时按需取文件。
+          # 上游完整历史 2~4G，这一步能省 2~5 分钟，且任意 ref/commit 仍可 checkout。
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${UPSTREAM_REPO}.git" "$BUILD_DIR/repo"
+          cd "$BUILD_DIR/repo"
+          if ! git checkout "$UPSTREAM_REF" 2>/dev/null; then
+            echo "[i] 本地没有 ${UPSTREAM_REF}，改从远端直接取"
+            git fetch origin "$UPSTREAM_REF"
+            git checkout --detach FETCH_HEAD
+          fi
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          # 固件内的 DISTRIB_REVISION 就是 getver.sh 的输出，在线更新按它比较新旧
+          REVISION=$(bash ./scripts/getver.sh 2>/dev/null || true)
+          echo "revision=${REVISION}" >> "$GITHUB_OUTPUT"
+          echo "[i] 源码 revision（在线更新识别用）: ${REVISION:-unknown}"
+          mkdir -p "$BUILD_DIR/repo/dl" "$BUILD_DIR/repo/.ccache"
+          echo "commit: $(git log -1 --pretty='%h %s')"
+
+      - name: 载入 APK 签名密钥（在线软件源）
+        id: apksign
+        if: ${{ !inputs.check_only }}
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          if [ -z "${APK_SIGNING_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=在线软件源未启用::未配置 secrets.APK_SIGNING_KEY，固件不会写入在线源，也不会发布软件源"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$APK_SIGNING_KEY" | tr -d '\r' > private-key.pem
+          if ! openssl ec -in private-key.pem -check -noout >/dev/null 2>&1; then
+            echo "::error::APK_SIGNING_KEY 不是有效的 EC 私钥（需 prime256v1/P-256 PEM）"
+            exit 1
+          fi
+          openssl ec -in private-key.pem -pubout -out public-key.pem 2>/dev/null
+          chmod 644 public-key.pem
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "[OK] 已载入固定 APK 签名密钥（固件公钥由 private-key.pem 派生）"
+
+      - name: 拷入构建配置文件
+        run: |
+          set -euo pipefail
+          cfg="$GITHUB_WORKSPACE/cfg"
+          cd "$BUILD_DIR/repo"
+          shopt -s nullglob
+          for f in plugins.conf plugins-*.conf packages.extra.conf packages.repo.conf feeds.extra.conf; do
+            [ -e "$cfg/$f" ] || continue
+            cp -v "$cfg/$f" .
+          done
+          if [ -d "$cfg/files" ]; then
+            mkdir -p files
+            cp -a "$cfg/files/." files/
+            echo "[i] 已应用 files/ 覆盖目录（并入源码树 files/，编译时打进 rootfs）"
+          fi
+          # 在线更新：luci-app-zwrt-update 指向当前构建仓库，其余选项沿用插件默认值
+          mkdir -p files/etc/config
+          cat > files/etc/config/zwrt_update <<EOF
+          config update 'main'
+              option repository '${GITHUB_REPOSITORY}'
+          EOF
+          echo "[i] 在线更新配置: repository=${GITHUB_REPOSITORY}"
+          # 默认主题：Lusion（主题自带 85_luci-theme-lusion 首启脚本同样会设为默认，这里写死保证首启即生效）
+          cat > files/etc/config/luci <<'EOF'
+          config core main
+              option lang auto
+              option mediaurlbase /luci-static/lusion
+              option resourcebase /luci-static/resources
+              option ubuspath /ubus/
+
+          config extern flash_keep
+              option uci "/etc/config/"
+              option dropbear "/etc/dropbear/"
+              option openvpn "/etc/openvpn/"
+              option passwd "/etc/passwd"
+              option opkg "/etc/opkg.conf"
+              option firewall "/etc/firewall.user"
+              option uploads "/lib/uci/upload/"
+
+          config internal languages
+
+          config internal sauth
+              option sessionpath "/tmp/luci-sessions"
+              option sessiontime 3600
+
+          config internal ccache
+              option enable 1
+
+          config internal themes
+              option Lusion /luci-static/lusion
+
+          config internal apply
+              option rollback 90
+              option holdoff 4
+              option timeout 5
+              option display 1.5
+          EOF
+          echo "[i] 默认主题: Lusion (/luci-static/lusion)"
+          echo "[i] 当前配置清单:"
+          ls -l plugins*.conf packages.extra.conf packages.repo.conf feeds.extra.conf 2>/dev/null || true
+
+      - name: 写入在线软件源配置
+        if: ${{ !inputs.check_only }}
+        env:
+          APK_REPO_ENABLED: ${{ steps.apksign.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          mkdir -p files/etc/apk/repositories.d
+          # 官方 downloads.openwrt.org 没有 zte/zx279133、zte/zx279132 这两个第三方 subtarget，
+          # 默认 distfeeds 只会让 apk update 404，统一清空，只留下方自定义源
+          cat > files/etc/apk/repositories.d/distfeeds.list <<'EOF'
+          # 官方源不适用于本机型，在线软件源见 customfeeds.list
+          EOF
+          if [ "${APK_REPO_ENABLED:-false}" = "true" ]; then
+            # 在线软件源按机型独立托管在 GitHub Pages：
+            # https://<owner>.github.io/<repo>/pkgs/<机型>/packages.adb
+            pages_owner="${GITHUB_REPOSITORY%%/*}"
+            pages_base="https://${pages_owner,,}.github.io/${GITHUB_REPOSITORY#*/}"
+            feed_url="${pages_base}/pkgs/${DEVICE}/packages.adb"
+            echo "${feed_url}" \
+              > files/etc/apk/repositories.d/customfeeds.list
+            # 公钥显式打进固件 /etc/apk/keys/，不再依赖上游 base-files 的 BUILD_KEY_APK_PUB 默认值
+            if [ ! -s public-key.pem ]; then
+              echo "::error::缺少 public-key.pem，无法写入固件公钥（检查「载入 APK 签名密钥」步骤）"
+              exit 1
+            fi
+            mkdir -p files/etc/apk/keys
+            cp public-key.pem files/etc/apk/keys/public-key.pem
+            chmod 644 files/etc/apk/keys/public-key.pem
+            echo "[i] 在线软件源（机型 ${DEVICE}）: ${feed_url}"
+            echo "[i] APK 公钥已写入固件: files/etc/apk/keys/public-key.pem"
+          else
+            printf '%s\n' '# 在线软件源未启用（构建时未配置 secrets.APK_SIGNING_KEY）' \
+              > files/etc/apk/repositories.d/customfeeds.list
+            echo "[i] 未配置 APK_SIGNING_KEY，在线软件源置空"
+          fi
+
+      - name: 追加额外 feeds（可选）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          if [ -f feeds.extra.conf ]; then
+            echo "[i] 检测到 feeds.extra.conf，追加到 feeds.conf.default"
+            sed -e 's/\r$//' feeds.extra.conf | grep -Ev '^[[:space:]]*(#|$)' >> feeds.conf.default || true
+            echo "当前 feed 列表:"; cat feeds.conf.default
+          else
+            echo "[i] 无额外 feed"
+          fi
+
+      - name: 计算缓存 key
+        id: cachekey
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          # key 只允许 [A-Za-z0-9._-]，其余换成连字符（与 cache-keepalive / cleanup 的前缀规则一致）
+          slug() { printf '%s' "${1:-unknown}" | tr -c 'A-Za-z0-9._-' '-'; }
+          repo_slug=$(slug "${UPSTREAM_REPO:-fxfall/ZWRT}")
+          ref_slug=$(slug "${UPSTREAM_REF:-master}")
+          week=$(TZ=Asia/Shanghai date +%G%V)
+          dl_prefix="zwrt-dl-${repo_slug}-${ref_slug}"
+          ccache_prefix="zwrt-ccache"
+          ccache_key="${ccache_prefix}-${{ github.run_id }}-${{ github.run_attempt }}"
+          echo "dl_prefix=${dl_prefix}" >> "$GITHUB_OUTPUT"
+          echo "dl_key=${dl_prefix}-${week}" >> "$GITHUB_OUTPUT"
+          echo "ccache_prefix=${ccache_prefix}" >> "$GITHUB_OUTPUT"
+          echo "ccache_key=${ccache_key}" >> "$GITHUB_OUTPUT"
+          echo "[i] dl 缓存（按周）: ${dl_prefix}-${week}"
+          echo "[i] ccache 缓存（滚动）: ${ccache_key}"
+
+      # dl 与 ccache 分开缓存、生命周期不同：
+      #   dl     按「仓库 + ref + ISO 周」做 key，只增不减；make download 成功即存，不等编译结束
+      #   ccache 每轮成功存新 key（run_id + attempt），恢复按前缀取最新一份，跨轮累计
+      - name: 恢复 dl 缓存（按周）
+        id: dlrestore
+        if: ${{ !inputs.check_only }}
+        uses: actions/cache/restore@v4
+        with:
+          path: /mnt/wrt/repo/dl
+          key: ${{ steps.cachekey.outputs.dl_key }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.dl_prefix }}-
+
+      - name: 恢复 ccache 滚动缓存
+        id: ccrestore
+        if: ${{ !inputs.check_only }}
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: /mnt/wrt/repo/.ccache
+          key: ${{ steps.cachekey.outputs.ccache_key }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.ccache_prefix }}-
+
+      # 必须排在写 .config 之前：luci 等包只有 feeds 装好后才会进入包索引
+      - name: 更新 feeds
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # feeds install 会把包软链平铺到 package/feeds/<feed>/<包名>，
+          # 只做数量级校验，避免依赖具体路径。
+          # 四个主 feed 要有 5 个包以上；第三方 feed 可能只有 2~3 个包（easytier 就是 3 个），按至少 1 个判
+          for f in $(grep -E '^src-' feeds.conf.default | awk '{print $2}'); do
+            cnt=$(ls -1 "package/feeds/$f" 2>/dev/null | wc -l)
+            echo "  - feed '$f': $cnt 个包"
+            case "$f" in
+              packages|luci|routing|telephony) min=5 ;;
+              *) min=1 ;;
+            esac
+            if [ "${cnt:-0}" -lt "$min" ]; then
+              echo "::error::feed '$f' 没有装上（期望至少 $min 个包），检查 feeds.conf.default 里对应的源是否可访问"
+              exit 1
+            fi
+          done
+          echo "[OK] feeds 均已安装"
+
+      # 处理仓库/官方 feed 里都没有的插件，或需要用第三方源码覆盖上游同名包：
+      # 从 GitHub 拉单个包目录放到 package/<包名> 或指定的 feeds/<feed>/... 路径。
+      # 同一仓库被多个包引用时只 clone 一次，复用本地副本
+      - name: 追加外部插件（可选）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          [ -f packages.extra.conf ] || { echo "[i] 无 packages.extra.conf，跳过"; exit 0; }
+          echo "[i] 读取 packages.extra.conf"
+
+          clone_root="$BUILD_DIR/extpkg/repos"
+          rm -rf "$clone_root"; mkdir -p "$clone_root"
+          declare -A cloned=()
+          repo_idx=0
+          overridden=0
+
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%%#*}"
+            line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            [ -z "$line" ] && continue
+
+            set -- $line
+            name="$1"; url="${2:-}"; sub="${3:-}"; target="${4:-}"
+            if [ -z "$url" ]; then
+              echo "::error::行格式错误（需要: 包名 仓库地址 [包目录] [源码树目标路径]）: $line"; exit 1
+            fi
+
+            ref=""
+            case "$url" in
+              *@*) ref="${url##*@}"; url="${url%@*}" ;;
+            esac
+
+            key="${url}@${ref}"
+            if [ -z "${cloned[$key]:-}" ]; then
+              dest="$clone_root/repo-$((repo_idx += 1))"
+              echo "[i] clone $url ${ref:+($ref)}"
+              if [ -n "$ref" ]; then
+                git clone --depth 1 --branch "$ref" "$url" "$dest"
+              else
+                git clone --depth 1 "$url" "$dest"
+              fi
+              cloned[$key]="$dest"
+            else
+              dest="${cloned[$key]}"
+              echo "[i] 复用已克隆仓库: $url ${ref:+($ref)}"
+            fi
+
+            src="$dest"
+            [ -n "$sub" ] && [ "$sub" != "." ] && src="$dest/$sub"
+            if [ ! -f "$src/Makefile" ]; then
+              echo "::error::$name 指定的目录下没有 Makefile"
+              echo "仓库里可用的 Makefile 位置："
+              find "$dest" -maxdepth 3 -name Makefile -printf '  %P\n' | head -20 || true
+              exit 1
+            fi
+
+            dest_dir="${target:-package/$name}"
+            echo "[i] $name <- $url ${ref:+($ref)}"
+            rm -rf "$dest_dir"
+            cp -a "$src" "$dest_dir"
+            rm -rf "$dest_dir/.git"
+            pkg=$(sed -n 's/^[[:space:]]*PKG_NAME[[:space:]]*[?:]*=[[:space:]]*//p' "$dest_dir/Makefile" | head -n1 | tr -d '[:space:]')
+            echo "  -> $dest_dir  (PKG_NAME=${pkg:-未声明})"
+            if [ -n "$pkg" ] && [ "$pkg" != "$name" ]; then
+              echo "::warning::目录名 $name 与 PKG_NAME=$pkg 不一致，plugins.conf 里要写 $pkg"
+            fi
+            [ -n "$target" ] && overridden=1
+          done < packages.extra.conf
+          if [ "$overridden" -eq 1 ]; then
+            # 覆盖 feeds/<feed>/... 后重建 package/feeds 软链，避免同名包重复或软链指向旧目录
+            ./scripts/feeds install -a
+            echo "[OK] 已刷新 feeds install 软链（覆盖上游同名包）"
+          fi
+          echo "[OK] 外部插件已放入源码树（已按仓库复用 clone）"
+
+      - name: 写入基础配置并锁定机型
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          # 上游 2026-12-26 起把 ZX279132 拆成独立 subtarget（SUBTARGETS:=zx279133 zx279132），
+          # 板级 .mk 按 SUBTARGET 条件引入；本仓库四台中仅 zte_g7615 属 zx279132，其余为 zx279133。
+          case "$DEVICE" in
+            zte_g7615) SUBTARGET=zx279132 ;;
+            *)         SUBTARGET=zx279133 ;;
+          esac
+          echo "SUBTARGET=${SUBTARGET}" >> "$GITHUB_ENV"
+          # CONFIG_CCACHE 依赖 CONFIG_DEVEL，两行必须同时写入，否则 make defconfig 会静默清掉 CCACHE
+          # USE_APK/SIGNED_PACKAGES 显式写死：在线软件源的 packages.adb 依赖 apk 与签名索引
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_${SUBTARGET}=y
+          CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_${DEVICE}=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_USE_APK=y
+          CONFIG_SIGNED_PACKAGES=y
+          EOF
+          make defconfig
+          grep -q "^CONFIG_TARGET_zte_${SUBTARGET}_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE}（subtarget ${SUBTARGET}）未生效：名称拼错，或当前源码还没有这个机型（先 Sync fork）"; exit 1; }
+          echo "[OK] 机型: ${DEVICE}（subtarget ${SUBTARGET}），默认包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
+
+      - name: 应用插件清单
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          conf_files=()
+          [ -f plugins.conf ] && conf_files+=("plugins.conf")
+          [ -f "plugins-${DEVICE}.conf" ] && conf_files+=("plugins-${DEVICE}.conf")
+          if [ ${#conf_files[@]} -eq 0 ]; then
+            echo "[i] 没有 plugins.conf，保持默认配置"
+            exit 0
+          fi
+
+          # 按清单顺序逐行解析，后出现的规则覆盖先出现的：
+          # plugins-<机型>.conf 排在 plugins.conf 之后，其 -包名 可覆盖 plugins.conf 的 +包名。
+          # 每个包在 plugin-extra.config 中只保留最终一条，避免 sort -u 把 =n 排到 =y 前面。
+          {
+            for cf in "${conf_files[@]}"; do
+              echo "[i] 读取插件清单: $cf" >&2
+              awk '
+                {
+                  orig = $0
+                  sub(/#.*/, ""); gsub(/\r/, "")
+                  sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+                  if ($0 == "") next
+                  flag = "y"
+                  # -包名 与 - 包名 都支持；只取包名字段，忽略行尾多余文字
+                  if (substr($0, 1, 1) == "-") {
+                    flag = "n"
+                    sub(/^-[[:space:]]*/, "")
+                  }
+                  pkg = $1
+                  if (pkg !~ /^[A-Za-z0-9_-]+$/) {
+                    printf "::error::插件清单 %s 包名非法: %s\n", FILENAME, orig > "/dev/stderr"
+                    bad = 1
+                    next
+                  }
+                  print pkg " " flag
+                }
+                END { exit (bad ? 1 : 0) }
+              ' "$cf"
+            done
+          } | awk '
+            !seen[$1]++ { order[++k] = $1 }
+            { val[$1] = $2 }
+            END {
+              for (i = 1; i <= k; i++)
+                print "CONFIG_PACKAGE_" order[i] "=" val[order[i]]
+            }
+          ' > plugin-extra.config
+
+          # 移除 .config 中与清单同名的旧符号行（=y/=n 与 is not set），
+          # 再追加最终规则，保证 =n 不会因 .config 里残留的旧 =y 而被覆盖
+          awk '
+            FILENAME == ARGV[1] {
+              sym = $0; sub(/=.*/, "", sym)
+              drop[sym] = 1
+              next
+            }
+            /^CONFIG_PACKAGE_[^=]*=/ {
+              sym = $0; sub(/=.*/, "", sym)
+              if (sym in drop) next
+            }
+            /^# CONFIG_PACKAGE_.* is not set$/ {
+              sym = substr($0, 3)
+              sub(/ is not set$/, "", sym)
+              if (sym in drop) next
+            }
+            { print }
+          ' plugin-extra.config .config > .config.zwrt.tmp
+          mv .config.zwrt.tmp .config
+          cat plugin-extra.config >> .config
+
+          echo "=== 待应用 ==="; cat plugin-extra.config
+          make defconfig
+
+          add_list=$(awk -F= '$2 == "y" { sub(/^CONFIG_PACKAGE_/, "", $1); printf "%s ", $1 }' plugin-extra.config)
+          del_list=$(awk -F= '$2 == "n" { sub(/^CONFIG_PACKAGE_/, "", $1); printf "%s ", $1 }' plugin-extra.config)
+
+          rc=0
+          for n in $add_list; do
+            if ! grep -qxF "CONFIG_PACKAGE_${n}=y" .config; then
+              if grep -qxF "# CONFIG_PACKAGE_${n} is not set" .config; then
+                echo "::error::插件 '$n' 存在但被关闭了（依赖不满足或与其它包冲突）"
+              else
+                echo "::error::插件 '$n' 在配置里不存在：名字拼错、所在 feed 没装，或外部插件的 PKG_NAME 与包名不一致"
+              fi
+              rc=1
+            fi
+          done
+          for n in $del_list; do
+            if grep -qxF "CONFIG_PACKAGE_${n}=y" .config; then
+              echo "::warning::插件 '$n' 已显式关闭但仍被启用（多半被其它包 select 强制），要关掉得改代码层"
+            fi
+          done
+
+          echo "=== 当前启用的 LuCI 应用 ==="
+          grep -oP '^CONFIG_PACKAGE_\Kluci-app-[a-z0-9-]+(?==y)' .config | sort | tr '\n' ' ' || true
+          echo
+          echo "=== 已选中包总数: $(grep -c '^CONFIG_PACKAGE_.*=y' .config) ==="
+          # 仅软件源包不写进 .config（不编入固件），这里只校验包名存在
+          if [ -f packages.repo.conf ]; then
+            while IFS= read -r raw || [ -n "$raw" ]; do
+              line="${raw%%#*}"
+              line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+              [ -z "$line" ] && continue
+              if ! printf '%s' "$line" | grep -qE '^[A-Za-z0-9_-]+$'; then
+                echo "::error::packages.repo.conf 包名非法: $line"
+                rc=1
+                continue
+              fi
+              if ! grep -qxF "CONFIG_PACKAGE_${line}=y" .config \
+                 && ! grep -qxF "CONFIG_PACKAGE_${line}=n" .config \
+                 && ! grep -qxF "# CONFIG_PACKAGE_${line} is not set" .config; then
+                echo "::error::仅软件源包 '$line' 在配置里不存在：名字拼错或所在 feed 没装"
+                rc=1
+              else
+                echo "[i] 仅软件源包（不进固件）: ${line}"
+              fi
+            done < packages.repo.conf
+          fi
+          exit $rc
+
+      - name: 写入版本号（含编译日期）
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          # 时间戳在 prepare 统一生成（各机型共用，Release tag 与文件名一致），这里兜底
+          : "${STAMP:=$(date +%y%m%d-%H%M)}"
+          BASE=$(grep -m1 '^CONFIG_VERSION_NUMBER=' .config | cut -d= -f2- | tr -d '"' || true)
+          if [ -z "$BASE" ]; then
+            BASE=$(sed -n 's/^VERSION_NUMBER:=\$(if \$(VERSION_NUMBER),\$(VERSION_NUMBER),\([^)]*\))/\1/p' include/version.mk | head -1)
+          fi
+          [ -n "$BASE" ] || BASE=SNAPSHOT
+          VERSION="${BASE}-${STAMP}"
+
+          sed -i '/^CONFIG_VERSION_NUMBER=/d; /^CONFIG_VERSION_FILENAMES=/d' .config
+          printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_FILENAMES=y\n' "$VERSION" >> .config
+
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "STAMP=${STAMP}" >> "$GITHUB_ENV"
+          echo "[OK] 固件版本号 = ${VERSION}（同时写入文件名与 /etc/openwrt_release）"
+          tail -3 .config
+
+      - name: 写入品牌与版本描述
+        if: ${{ !inputs.check_only }}
+        env:
+          # 仓库标识：默认取当前仓库，改名或被人 fork 后会自动跟着变。
+          # 想固定成字面量就改成 REPO_SLUG: 'NARIO520/ZWRT-builder'
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          RELEASE_TPL="package/base-files/files/etc/openwrt_release"
+          [ -f "$RELEASE_TPL" ] || { echo "::error::找不到 $RELEASE_TPL"; exit 1; }
+          [ -n "${REPO_SLUG:-}" ] || { echo "::error::REPO_SLUG 为空，无法写入仓库标识"; exit 1; }
+
+          # 描述行 = LuCI 概览页那一行「固件版本」：
+          #   ZWRT 25.12-SNAPSHOT-261207-2107 · NARIO520/ZWRT-builder · r38499-009a677a43
+          # %D = 底包名；%V = CONFIG_VERSION_NUMBER（已含编译时间戳，和文件名完全一致）；
+          # %C = VERSION_CODE（源码 revision，如 r38499-009a677a43）。
+          # 全部用上游模板变量而不是写死字符串：版本号只有 .config 一个源头，不会两处打架。
+          # 既然要显示 commit，DISTRIB_REVISION 就不再置空，避免「字段为空但描述里有 commit」的自相矛盾。
+          sed -i "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION='%D %V · ${REPO_SLUG} · %C'|" "$RELEASE_TPL"
+
+          # 上游一旦改了模板（比如把 DISTRIB_DESCRIPTION 拆行或换变量），
+          # sed 会静默不生效，这里显式兜住
+          grep -qF "DISTRIB_DESCRIPTION='%D %V · ${REPO_SLUG} · %C'" "$RELEASE_TPL" \
+            || { echo "::error::openwrt_release 模板结构与预期不符，品牌描述没写进去"; cat "$RELEASE_TPL"; exit 1; }
+
+          echo "[brand] 固件版本描述 = %D %V · ${REPO_SLUG} · %C"
+
+      - name: 下载源码包
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          # 清理 dl 残片的函数统一放在 scripts/clean_dl_junk.sh（与「编译仅软件源包」步骤共用一份）
+          source "$GITHUB_WORKSPACE/cfg/scripts/clean_dl_junk.sh"
+          # 下载失败多为瞬时网络抖动：重试 3 次并清理损坏残片，不做 -j1 全量重下
+          dl_ok=0
+          for attempt in 1 2 3; do
+            rc=0
+            make download -j"$(nproc)" || rc=$?
+            if [ "$rc" -eq 0 ]; then dl_ok=1; break; fi
+            echo "::warning::make download 第 $attempt 次失败，清理残片后重试"
+            clean_dl_junk
+          done
+          [ "$dl_ok" -eq 1 ] || { echo "::error::make download 连续 3 次失败"; exit 1; }
+          # 清理下载失败留下的错误页/空文件，避免被 dl 缓存复用
+          clean_dl_junk
+
+      # dl 缓存不等编译结束：只要 make download 成功就存，编译失败也不浪费已下载的源码包。
+      # 当周 key 已命中时跳过保存（同一 key 重复保存无意义，且并发保存只有首个成功）
+      - name: 保存 dl 缓存（按周）
+        if: ${{ !inputs.check_only && success() && steps.dlrestore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/save@v4
+        with:
+          path: /mnt/wrt/repo/dl
+          key: ${{ steps.cachekey.outputs.dl_key }}
+
+      - name: 编译固件
+        if: ${{ !inputs.check_only }}
+        # 步骤级超时（job 上限 360）：超时按步骤失败处理而不是取消整个 job，
+        # 末尾的「上传失败构建日志」仍能执行并留下日志 artifact
+        timeout-minutes: 260
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          export CCACHE_DIR="$PWD/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          ccache -z || true
+          trap 'echo "===== ccache 命中率统计 ====="; ccache -s || true' EXIT
+          # PKG_GITBRANCH 置空：version.uc 的 branch 为空，状态栏前端自动过滤，不再追加 LuCI 分支后缀
+          # 不再用 make -j1 V=s 全树重试（OpenWrt 近乎重编全树且易撞 350 分钟超时）；
+          # 失败时按上游 include/subdir.mk 的 "ERROR: <subdir> ... failed to build." 定位首个失败子目录，
+          # 仅对该子目录做 -j1 V=s 诊断/重试，成功后增量续编剩余目标，否则直接带真实错误退出。
+          : > build.log
+          rc=0
+          make -j"$(nproc)" PKG_GITBRANCH="" 2>&1 | tee -a build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            fail_sub=$(awk '/ERROR: / && /failed to build/ { if (match($0, /ERROR: [^[:space:]]+/)) { s=substr($0,RSTART,RLENGTH); sub(/^ERROR: /,"",s) } } END { if (s != "") print s }' build.log || true)
+            echo "::error::并行编译失败（exit $rc）${fail_sub:+；首个失败子目录：$fail_sub}"
+            if [ -n "$fail_sub" ]; then
+              case "$fail_sub" in
+                target/linux*) retry_target="target/linux/install" ;;
+                *) retry_target="${fail_sub}/compile" ;;
+              esac
+              echo "[i] 仅对该子目录做 -j1 V=s 诊断/重试：$retry_target"
+              rc2=0
+              make -j1 V=s "$retry_target" PKG_GITBRANCH="" 2>&1 | tee -a build.log || rc2=$?
+              if [ "$rc2" -eq 0 ]; then
+                echo "[i] 该子目录重试成功，继续增量并行编译剩余目标"
+                rc=0
+                make -j"$(nproc)" PKG_GITBRANCH="" 2>&1 | tee -a build.log || rc=$?
+              else
+                rc=$rc2
+              fi
+            fi
+            if [ "$rc" -ne 0 ]; then
+              # build.log 是 tee -a 追加的：取最后一条 ERROR，避免定位到上一轮已重试成功的旧目录
+              fail_sub=$(awk '/ERROR: / && /failed to build/ { if (match($0, /ERROR: [^[:space:]]+/)) { s=substr($0,RSTART,RLENGTH); sub(/^ERROR: /,"",s) } } END { if (s != "") print s }' build.log || true)
+              if [ -n "$fail_sub" ] && [ -f "logs/$fail_sub/error.txt" ]; then
+                echo "--- logs/$fail_sub/error.txt（尾 40 行）---"
+                tail -n 40 "logs/$fail_sub/error.txt" || true
+              fi
+              echo "--- build.log（尾 40 行）---"
+              tail -n 40 build.log || true
+              exit "$rc"
+            fi
+          fi
+
+      # 仅软件源包：固件镜像已产出，这里临时启用它们（连带依赖）只编译出 .apk，
+      # 随后恢复固件 .config；收集产物阶段会把所有 .apk 汇入在线软件源。
+      - name: 编译仅软件源包（不编入固件）
+        id: repocompile
+        if: ${{ !inputs.check_only && steps.apksign.outputs.enabled == 'true' }}
+        # 仅软件源包只进在线源、不编入固件：失败/超时不应拖累该机型的固件发布
+        continue-on-error: true
+        # 首次编译 EasyTier / mwan3 / keepalived 等包（含依赖下载）耗时较长，给足 60 分钟
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          [ -f packages.repo.conf ] || { echo "[i] 无 packages.repo.conf，跳过"; exit 0; }
+          repo_list=""
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%%#*}"
+            line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            [ -z "$line" ] && continue
+            case "$line" in
+              -*|*[!A-Za-z0-9_-]*)
+                echo "::error::packages.repo.conf 包名非法: $line"; exit 1 ;;
+            esac
+            repo_list="$repo_list $line"
+          done < packages.repo.conf
+          [ -n "${repo_list// /}" ] || { echo "[i] packages.repo.conf 无生效包，跳过"; exit 0; }
+
+          cp .config .config.firmware
+          trap 'mv -f .config.firmware .config' EXIT
+          for n in $repo_list; do echo "CONFIG_PACKAGE_${n}=y" >> .config; done
+          make defconfig
+          for n in $repo_list; do
+            grep -qxF "CONFIG_PACKAGE_${n}=y" .config \
+              || { echo "::error::仅软件源包 '$n' 存在但依赖不满足，无法编译"; exit 1; }
+          done
+          # 与「下载源码包」步骤共用同一份清理函数，避免两处判断逻辑漂移
+          source "$GITHUB_WORKSPACE/cfg/scripts/clean_dl_junk.sh"
+          dl_ok=0
+          for attempt in 1 2 3; do
+            rc=0
+            make download -j"$(nproc)" || rc=$?
+            if [ "$rc" -eq 0 ]; then dl_ok=1; break; fi
+            echo "::warning::仅软件源包 make download 第 $attempt 次失败，清理残片后重试"
+            clean_dl_junk
+          done
+          [ "$dl_ok" -eq 1 ] || { echo "::error::仅软件源包 make download 连续 3 次失败"; exit 1; }
+          export CCACHE_DIR="$PWD/.ccache"
+          # 同样不做 -j1 全量重试：失败只单目录诊断并给出真实报错
+          : > build-repo.log
+          rc=0
+          make -j"$(nproc)" package/compile PKG_GITBRANCH="" 2>&1 | tee -a build-repo.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            fail_sub=$(awk '/ERROR: / && /failed to build/ { if (match($0, /ERROR: [^[:space:]]+/)) { s=substr($0,RSTART,RLENGTH); sub(/^ERROR: /,"",s) } } END { if (s != "") print s }' build-repo.log || true)
+            echo "::error::仅软件源包编译失败（exit $rc）${fail_sub:+；首个失败子目录：$fail_sub}"
+            if [ -n "$fail_sub" ]; then
+              echo "[i] 仅对该子目录做 -j1 V=s 诊断：${fail_sub}/compile"
+              make -j1 V=s "${fail_sub}/compile" PKG_GITBRANCH="" 2>&1 | tee -a build-repo.log || true
+              if [ -f "logs/$fail_sub/error.txt" ]; then
+                echo "--- logs/$fail_sub/error.txt（尾 40 行）---"
+                tail -n 40 "logs/$fail_sub/error.txt" || true
+              fi
+            fi
+            echo "--- build-repo.log（尾 40 行）---"
+            tail -n 40 build-repo.log || true
+            exit "$rc"
+          fi
+          for n in $repo_list; do
+            if ! find bin/packages "bin/targets/zte/${SUBTARGET:-zx279133}" -type f \
+                  \( -name "${n}-*.apk" -o -name "${n}_*.apk" \) -print -quit 2>/dev/null | grep -q .; then
+              echo "::error::仅软件源包 '$n' 未生成 .apk"; exit 1
+            fi
+          done
+          echo "[OK] 仅软件源包已生成 .apk（未编入固件）: ${repo_list# }"
+
+      - name: 输出编译信息
+        if: always()
+        run: |
+          cd "$BUILD_DIR/repo"
+          echo "=== df -h ==="; df -h / /mnt || true
+          echo "=== du ==="; du -sh build_dir dl staging_dir bin 2>/dev/null || true
+          echo "=== 产物 ==="; find "bin/targets/zte/${SUBTARGET:-zx279133}" -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
+
+      - name: 收集产物
+        if: ${{ !inputs.check_only }}
+        id: collect
+        env:
+          APK_REPO_ENABLED: ${{ steps.apksign.outputs.enabled }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.full_sha }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          # 仅软件源包步骤超时被杀时可能来不及恢复 .config：优先使用固件配置快照
+          CFG=.config
+          [ -f .config.firmware ] && CFG=.config.firmware
+          # 与「写入版本号」共用同一个时间戳；万一上一步没跑（不会发生，但兜一下）
+          : "${STAMP:=$(date +%y%m%d-%H%M)}"
+
+          mkdir -p upload
+          shopt -s nullglob
+          files=(bin/targets/zte/${SUBTARGET:-zx279133}/*.bin bin/targets/zte/${SUBTARGET:-zx279133}/*.itb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::未找到固件产物，编译可能未真正完成"; exit 1
+          fi
+          cp -v "${files[@]}" upload/
+          # 兜底：个别镜像规则不经过 IMG_PREFIX，文件名里没带版本号就补上去
+          # 注意：IMG_PREFIX 里的版本号经过 sanitize 转成小写，比较时必须忽略大小写
+          VERSION_LC=$(printf '%s' "${VERSION}" | tr 'A-Z' 'a-z')
+          for f in upload/*.bin upload/*.itb; do
+            [ -f "$f" ] || continue
+            case "$(basename "$f" | tr 'A-Z' 'a-z')" in
+              *"${VERSION_LC}"*) ;;
+              *)
+                nb=$(basename "$f" | sed "s/-\(squashfs-sysupgrade\|initramfs\)\./-${VERSION}-\1./")
+                [ "$nb" = "$(basename "$f")" ] || mv -v "$f" "upload/$nb"
+                ;;
+            esac
+          done
+
+          for f in bin/targets/zte/${SUBTARGET:-zx279133}/*.manifest bin/targets/zte/${SUBTARGET:-zx279133}/*.sha256sums; do
+            [ -f "$f" ] && cp -v "$f" upload/
+          done
+          cp "$CFG" "upload/config-${DEVICE}.txt"
+
+          # 在线软件源产物：收集本次编译出的 .apk + 能在发布环境重建索引的 host apk
+          if [ "${APK_REPO_ENABLED:-false}" = "true" ]; then
+            bundle="$BUILD_DIR/pkg-bundle"
+            rm -rf "$bundle"; mkdir -p "$bundle/pkgs" "$bundle/hostbin/lib"
+            # 不依赖 PACKAGE_DIR 合并目录，直接扫 bin 下所有 .apk（包含 feed 包与 target/kmod 包）
+            apk_collected=0
+            while IFS= read -r -d '' f; do
+              b=$(basename "$f")
+              if [ ! -e "$bundle/pkgs/$b" ]; then
+                cp -L "$f" "$bundle/pkgs/$b"
+                apk_collected=$((apk_collected + 1))
+              fi
+            done < <(find bin/packages "bin/targets/zte/${SUBTARGET:-zx279133}" -type f -name '*.apk' -print0 2>/dev/null)
+            if [ "$apk_collected" -eq 0 ]; then
+              echo "::warning::未找到本次编译出的 .apk，在线软件源将缺少本机型包"
+            else
+              # host apk 用于发布环境重建签名索引；上游路径可能变化，多候选查找，
+              # 缺失时只告警不中断 collect（固件产物与 Release 不应被这个附带工具拖挂）
+              host_apk=""
+              for cand in \
+                staging_dir/host/bin/apk \
+                "$(find staging_dir/host -maxdepth 4 -type f -name apk -print -quit 2>/dev/null || true)" \
+                "$(command -v apk 2>/dev/null || true)"; do
+                if [ -n "$cand" ] && [ -f "$cand" ]; then host_apk="$cand"; break; fi
+              done
+              if [ -z "$host_apk" ]; then
+                echo "::warning::未找到 host apk（staging_dir/host/bin/apk 路径可能已变化），本次仅收集 .apk 包，在线软件源索引将保持上一版本"
+              else
+                echo "[i] host apk: $host_apk"
+                cp -L "$host_apk" "$bundle/hostbin/apk"
+                (ldd "$host_apk" 2>/dev/null || true) | awk '/=> \//{print $3}' | while read -r lib; do
+                  case "$lib" in
+                    "$BUILD_DIR/repo"/*) cp -L "$lib" "$bundle/hostbin/lib/" || true ;;
+                  esac
+                done
+              fi
+              # 构建元数据：随软件包集合带给发布端，供门户展示「当前编译上游 commit / 内核版本 / 工作流 commit」
+              KVER=""
+              for kf in build_dir/target-*/linux-*/linux-*/include/config/kernel.release; do
+                if [ -f "$kf" ]; then KVER=$(tr -d '\r\n' < "$kf"); break; fi
+              done
+              if [ -z "$KVER" ]; then
+                for km in build_dir/target-*/linux-*/linux-*/Makefile; do
+                  [ -f "$km" ] || continue
+                  KVER=$(awk -F' = ' '/^VERSION =/{v=$2} /^PATCHLEVEL =/{p=$2} /^SUBLEVEL =/{s=$2} END{if (v && p && s) print v"."p"."s}' "$km")
+                  [ -n "$KVER" ] && break
+                done
+              fi
+              cat > "$bundle/meta.json" <<EOF
+                {
+                  "device": "${DEVICE}",
+                  "upstream_repo": "${UPSTREAM_REPO:-fxfall/ZWRT}",
+                  "upstream_ref": "${UPSTREAM_REF:-master}",
+                  "upstream_sha": "${UPSTREAM_SHA:-}",
+                  "kernel": "${KVER}",
+                  "workflow_repo": "${GITHUB_REPOSITORY:-}",
+                  "workflow_sha": "${GITHUB_SHA:-}",
+                  "workflow_ref": "${GITHUB_REF_NAME:-}",
+                  "run_number": "${GITHUB_RUN_NUMBER:-}",
+                  "run_attempt": "${GITHUB_RUN_ATTEMPT:-}",
+                  "stamp": "${STAMP}"
+                }
+          EOF
+              echo "[i] 构建元数据: 上游 ${UPSTREAM_REPO:-fxfall/ZWRT}@${UPSTREAM_REF:-master} ${UPSTREAM_SHA:-unknown}，内核 ${KVER:-unknown}，工作流 ${GITHUB_SHA:-unknown}"
+              tar -cf "$BUILD_DIR/pkg-bundle.tar" -C "$bundle" .
+              echo "[i] 软件包集合: ${apk_collected} 个 apk，tar $(du -h "$BUILD_DIR/pkg-bundle.tar" | cut -f1)"
+            fi
+          fi
+
+          ls -lh upload
+          echo "date=${STAMP}" >> "$GITHUB_OUTPUT"
+          echo "time_human=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
+
+      - name: 生成发布说明
+        if: ${{ !inputs.check_only }}
+        env:
+          UPSTREAM_SHORT_SHA: ${{ steps.upstream.outputs.short_sha }}
+          CONFIG_REPO_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          # 仅软件源包步骤超时被杀时可能来不及恢复 .config：优先使用固件配置快照，
+          # 避免把临时启用仅软件源包的配置写进 config-<机型>.txt / packages-<机型>.txt
+          CFG=.config
+          [ -f .config.firmware ] && CFG=.config.firmware
+
+          # ---------- 1) 管理入口：LAN IP 与 Web 端口 ----------
+          LAN_IP=""
+          PORT="80"
+          if [ -f files/etc/config/network ]; then
+            LAN_IP=$(sed -n "/config interface 'lan'/,/^config /p" files/etc/config/network \
+                     | grep -m1 'option ipaddr' | awk '{print $NF}' | tr -d "'" || true)
+          fi
+          [ -n "$LAN_IP" ] || LAN_IP="192.168.1.1"
+          if [ -f files/etc/config/uhttpd ]; then
+            L=$(grep -m1 'listen_http' files/etc/config/uhttpd | awk '{print $NF}' | tr -d "'\"\r" || true)
+            [ -n "$L" ] && PORT="${L##*:}"
+          fi
+
+          # ---------- 2) 账号 / 密码 ----------
+          PW_DESC="空密码（首次登录时密码框留空即可，SSH 同样免密）"
+          if [ -f files/etc/shadow ] && [ -n "$(grep -m1 '^root:' files/etc/shadow | cut -d: -f2)" ]; then
+            PW_DESC="已设置自定义密码（公开仓库不显示明文，见 files/etc/shadow）"
+          fi
+
+          # ---------- 3) 完整包清单（作为附件，方便核对） ----------
+          grep '^CONFIG_PACKAGE_.*=y' "$CFG" | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort > "upload/packages-${DEVICE}.txt"
+
+          # ---------- 4) 写 Markdown ----------
+          {
+            echo "## ZWRT 固件 · ${DEVICE}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| 管理地址 | http://${LAN_IP}:${PORT}/ |"
+            echo "| 登录用户 | \`root\` |"
+            echo "| 登录密码 | ${PW_DESC} |"
+            echo "| 固件版本 | \`${VERSION}\` |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` |"
+            echo "| 源码 | \`${UPSTREAM_REPO}@${UPSTREAM_SHORT_SHA}\`（ref \`${UPSTREAM_REF}\`） |"
+            echo "| 配置仓库 | \`${{ github.repository }}@${CONFIG_REPO_SHA:0:7}\` |"
+            echo "| 触发方式 | ${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}（run #${GITHUB_RUN_NUMBER}） |"
+            echo
+            echo "### 产物说明"
+            echo
+            zip_name="zwrt-${DEVICE}-${{ steps.collect.outputs.date }}.zip"
+            echo "固件整合包 \`${zip_name}\`（Actions Artifact 同名 zip），同时按机型发布更新 Release \`${DEVICE}-${STAMP}\`（供 \`luci-app-zwrt-update\` 在线升级，含未打包的 sysupgrade.bin 与 sha256sums.txt）。整合包解压后包含："
+            echo
+            for f in upload/*.bin upload/*.itb; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`：系统内升级用" ;;
+                *initramfs-factory.bin)  echo "- \`$(basename "$f")\`：从原厂固件刷入用" ;;
+                *initramfs.itb)          echo "- \`$(basename "$f")\`：U-Boot / 原厂工具刷入用" ;;
+                *)                       echo "- \`$(basename "$f")\`" ;;
+              esac
+            done
+            echo "- \`sha256sums.txt\`：包内文件校验（解压后 \`sha256sum -c sha256sums.txt\`）"
+            echo "- \`packages-${DEVICE}.txt\`：完整包清单；\`config-${DEVICE}.txt\`：编译配置；\`*.manifest\`：镜像文件清单；\`release-notes.md\`：本说明"
+            echo
+            echo "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。"
+          } > upload/release-notes.md
+
+          # 排除 sha256sums.txt 自身并排序，先写 /tmp 再移动，避免自引用哈希；
+          # --text 固定输出 "<hash>  <文件名>"（两空格），与下方按文件名 grep 的校验格式一致
+          ( cd upload && find . -maxdepth 1 -type f ! -name 'sha256sums.txt' -printf '%f\0' | LC_ALL=C sort -z | xargs -0 -r sha256sum --text > /tmp/sha256sums.txt )
+          mv /tmp/sha256sums.txt upload/sha256sums.txt
+          echo "--- 发布说明预览 ---"
+          cat upload/release-notes.md
+
+      - name: 打包固件整合包
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          command -v zip >/dev/null 2>&1 || { sudo apt-get -yqq update; sudo apt-get -yqq install zip; }
+          zip_name="zwrt-${DEVICE}-${{ steps.collect.outputs.date }}.zip"
+          rm -f "upload/${zip_name}"
+          # 收集 upload 下除目标 zip 外的全部产物（镜像 / manifest / 校验 / 清单 / 配置 / 发布说明）
+          shopt -s nullglob
+          entries=()
+          for f in upload/*; do
+            [ -f "$f" ] || continue
+            [ "$(basename "$f")" = "$zip_name" ] && continue
+            entries+=("$(basename "$f")")
+          done
+          if [ ${#entries[@]} -eq 0 ]; then
+            echo "::error::upload 目录为空，无法打包固件整合包"; exit 1
+          fi
+          # 镜像本身已压缩，zip 默认级别平铺打包（解压后直接得到文件）
+          ( cd upload && zip -q -X "$zip_name" "${entries[@]}" )
+          ls -lh "upload/${zip_name}"
+          # 把整合包自身的 SHA256 追加进 Release 说明；zip 内的说明与 sha256sums 仍是打包前版本，包内校验保持自洽
+          zip_sha=$(sha256sum "upload/${zip_name}" | awk '{print $1}')
+          printf '\n- 整合包 SHA256：`%s`  `%s`\n' "$zip_sha" "$zip_name" >> upload/release-notes.md
+          # release-notes.md 刚被追加改写：按机型 Release 上传的是 upload/ 全目录，
+          # 必须重算 upload/sha256sums.txt，否则在其中跑 sha256sum -c 时 release-notes.md 会校验失败。
+          # 排除 sha256sums.txt 自身避免自引用；zip 已生成，重算不会再改变 zip 内容。
+          ( cd upload && find . -maxdepth 1 -type f ! -name 'sha256sums.txt' -printf '%f\0' | LC_ALL=C sort -z | xargs -0 -r sha256sum --text > /tmp/sha256sums.new.txt )
+          mv /tmp/sha256sums.new.txt upload/sha256sums.txt
+          echo "[i] 固件整合包：upload/${zip_name}（$(du -h "upload/${zip_name}" | cut -f1)，sha256 ${zip_sha}）"
+
+      - name: 上传 artifact
+        if: ${{ !inputs.check_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-${{ matrix.device }}-${{ github.run_number }}-${{ github.run_attempt }}
+          # 带 run_attempt，避免 Re-run failed jobs 时与上一 attempt 的同名 artifact 冲突
+          # 整合包 + 发布说明：发布说明会被合并进同一个 Release 的正文
+          path: |
+            /mnt/wrt/repo/upload/zwrt-*.zip
+            /mnt/wrt/repo/upload/release-notes.md
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: 上传软件包集合（供在线软件源按机型发布）
+        if: ${{ (inputs.release || github.event_name == 'schedule') && !inputs.check_only && steps.apksign.outputs.enabled == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-PKGS-${{ matrix.device }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: /mnt/wrt/pkg-bundle.tar
+          if-no-files-found: warn
+          retention-days: 3
+          compression-level: 0
+
+      - name: 发布机型更新 Release
+        # 供 luci-app-zwrt-update 按 <device>-<yymmdd-HHMM> 匹配；--latest=false 保证 Latest 始终是合并 Release
+        if: ${{ (inputs.release || github.event_name == 'schedule') && !inputs.check_only }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          src=$(ls upload/*-squashfs-sysupgrade.bin 2>/dev/null | head -1 || true)
+          if [ -z "$src" ]; then
+            echo "[i] $DEVICE 没有 sysupgrade.bin，跳过机型更新发布"
+            exit 0
+          fi
+          # 插件优先用 GitHub API 的 sha256 digest，取不到时按文件名精确匹配 sha256sums.txt
+          [ -f upload/sha256sums.txt ] || { echo "::error::缺少 upload/sha256sums.txt"; exit 1; }
+          grep -q "  $(basename "$src")$" upload/sha256sums.txt || {
+            echo "::error::sha256sums.txt 中没有 $(basename "$src") 的校验行"; exit 1;
+          }
+          tag="${DEVICE}-${STAMP}"
+          # 同名 tag 已存在（同分钟重跑）先清理再建，避免创建失败
+          gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$tag" upload/* \
+            --target "$GITHUB_SHA" \
+            --title "ZWRT ${DEVICE} ${STAMP}" \
+            --notes-file upload/release-notes.md \
+            --latest=false
+          echo "[OK] 机型更新 Release 已创建：${tag}（含 $(basename "$src") 与 sha256sums.txt）"
+
+      # 失败诊断：把几万行日志里的真实报错提炼成注解（::error::）与 Step Summary，
+      # 不用下载 BUILDLOG artifact 也能一眼看到失败原因。放在上传日志之前，仅做只读分析。
+      - name: 失败诊断（错误摘要）
+        if: ${{ (failure() || steps.repocompile.outcome == 'failure') && !inputs.check_only }}
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          cd "$BUILD_DIR/repo" 2>/dev/null || { echo "[i] 源码目录不存在，跳过失败诊断"; exit 0; }
+
+          # 1) 从固件编译日志 / 仅软件源包日志中抓取典型报错行
+          ERRS=""
+          for f in build.log build-repo.log; do
+            [ -f "$f" ] || continue
+            part=$(grep -nE '(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+|make(\[[0-9]+\])?: \*\*\*)|unable to select packages|no such package|Image too big' "$f" \
+              | tail -20 | tr -d '\r' || true)
+            [ -n "$part" ] && ERRS="${ERRS}${part}"$'\n'
+          done
+
+          # 2) 定位最后一个失败子目录（build.log 是 tee -a 追加，取最后一条避免命中已重试成功的旧目录）
+          fail_sub=""
+          for f in build.log build-repo.log; do
+            [ -f "$f" ] || continue
+            s=$(awk '/ERROR: / && /failed to build/ { if (match($0, /ERROR: [^[:space:]]+/)) { s=substr($0,RSTART,RLENGTH); sub(/^ERROR: /,"",s) } } END { if (s != "") print s }' "$f" || true)
+            [ -n "$s" ] && fail_sub="$s"
+          done
+
+          # 3) 子目录 error.txt 才是编译器/链接器的原始报错，补充进来
+          SUBLOG=""
+          if [ -n "$fail_sub" ] && [ -f "logs/$fail_sub/error.txt" ]; then
+            SUBLOG="logs/$fail_sub/error.txt"
+            part=$(grep -nE 'error:|ERROR:|undefined reference to|No space left on device|Killed|Cannot open .*root-|Error in reading or end of file|Restart config' "$SUBLOG" \
+              | tail -20 | tr -d '\r' || true)
+            [ -n "$part" ] && ERRS="${ERRS}${part}"$'\n'
+          fi
+
+          echo "===== 关键错误行 ====="
+          if printf '%s' "$ERRS" | grep -q '[^[:space:]]'; then
+            printf '%s' "$ERRS" | tail -4 | while IFS= read -r l; do
+              [ -n "$l" ] || continue
+              # ::error:: 注解里 % 需转义为 %25，过长行截断，避免刷屏
+              esc=$(printf '%s' "$l" | sed 's/%/%25/g' | tr -d '\r' | cut -c1-300)
+              echo "::error::${esc}"
+            done
+          else
+            echo "::error::日志中未匹配到常见错误特征，请查看下方日志尾部或 BUILDLOG artifact"
+          fi
+
+          # 4) 写入 Step Summary，失败原因直接显示在 Actions 运行页
+          {
+            echo "## ❌ 构建/发布失败：\`${DEVICE}\`"
+            echo
+            echo "> 失败可能发生在编译、仅软件源包编译、产物收集或 Release 发布阶段，以下为日志中的关键报错。"
+            echo
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 运行 | [#${GITHUB_RUN_NUMBER} (attempt ${GITHUB_RUN_ATTEMPT})](${RUN_URL}) |"
+            echo "| 机型 / subtarget | \`${DEVICE}\` / \`${SUBTARGET:-unknown}\` |"
+            echo "| 失败子目录 | \`${fail_sub:-未定位到}\` |"
+            echo "| 日志 artifact | \`BUILDLOG-${DEVICE}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}\` |"
+            echo
+            echo "### 真实错误行"
+            echo '```'
+            printf '%s' "$ERRS" | tail -30 || true
+            echo '```'
+            for f in build.log build-repo.log "$SUBLOG"; do
+              [ -n "$f" ] && [ -f "$f" ] || continue
+              echo
+              echo "### \`$f\` 末尾 40 行"
+              echo '```'
+              tail -n 40 "$f" | tr -d '\r' || true
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+          echo "[OK] 失败诊断已写入 Step Summary"
+
+      # 放在 build job 末尾：failure() 只反映「此前步骤是否失败」，
+      # 若放在编译固件之后，后面仅软件源包编译 / collect / 发布步骤失败时会漏传日志
+      - name: 上传失败构建日志
+        if: ${{ (failure() || steps.repocompile.outcome == 'failure') && !inputs.check_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          # 不带 ZWRT- 前缀，避免被 publish-release / deploy-pages 的下载 pattern 匹配
+          name: BUILDLOG-${{ matrix.device }}-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            /mnt/wrt/repo/build.log
+            /mnt/wrt/repo/build-repo.log
+            /mnt/wrt/repo/logs
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 6
+
+      # 缓存保存放最后：属于尽力而为的产物，即使上传慢/失败也不挤占固件收集、上传与发布的时间，
+      # 也不让 job 超时在关键产物产出前触发；continue-on-error 保证缓存问题不把成功构建标红。
+      # ccache 用「每轮新 key」滚动：多机型并行时都尝试保存同一 key，首个成功者生效，
+      # 其余因 key 已存在直接跳过；下一轮按前缀恢复时自动拿到最新一份。
+      - name: 保存 ccache 滚动缓存
+        if: ${{ success() && !inputs.check_only }}
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: actions/cache/save@v4
+        with:
+          path: /mnt/wrt/repo/.ccache
+          key: ${{ steps.cachekey.outputs.ccache_key }}
+
+  # 本次所有成功机型的固件整合包，合并发布到同一个 Release（tag: zwrt-<时间戳>）
+  #   - 各机型的 zip 挂在同一个 Release 下，打包成一个「固件集合」发布，并设为 Latest
+  #   - 各机型的 <device>-<yymmdd-HHMM> 更新 Release 由 build job 独立创建，供 luci-app-zwrt-update 使用
+  publish-release:
+    name: 创建 Release（合并机型）
+    needs: [prepare, build]
+    if: ${{ always() && !cancelled() && !inputs.check_only && !inputs.publish_run_id && (inputs.release || github.event_name == 'schedule') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    # 多个运行同时发布时串行执行，避免同名 tag 互相覆盖
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      STAMP: ${{ needs.prepare.outputs.stamp }}
+      ALL_DEVICES: ${{ needs.prepare.outputs.devices }}
+    steps:
+      - name: 下载各机型固件产物
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          # 只取当前 attempt，避免 Re-run 时混入上次 attempt 的产物；
+          # 同时会匹配 ZWRT-PKGS-*（pkg-bundle.tar），下面按文件类型忽略
+          pattern: ZWRT-*-${{ github.run_number }}-${{ github.run_attempt }}
+          path: bundles
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 合并发布说明并创建 Release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(bundles/*/zwrt-*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::error::没有收到任何机型的固件整合包（编译可能全部失败），无法创建 Release"
+            exit 1
+          fi
+          tag="zwrt-${STAMP}"
+          echo "[i] 合并 Release tag：${tag}"
+          rm -rf dist notes.md; mkdir -p dist
+          included=""
+          missing=""
+          for z in "${zips[@]}"; do
+            b=$(basename "$z")
+            # 文件名：zwrt-<机型>-<yymmdd-HHMM>.zip（机型名可能自带 -，所以从尾部锚定时间戳）
+            if [[ "$b" =~ ^zwrt-(.+)-([0-9]{6}-[0-9]{4})\.zip$ ]]; then
+              dev="${BASH_REMATCH[1]}"
+              fstamp="${BASH_REMATCH[2]}"
+            else
+              echo "::warning::跳过不符合命名规则的整合包：$b"
+              continue
+            fi
+            if [ "$fstamp" != "$STAMP" ]; then
+              echo "::warning::$b 的时间戳 $fstamp 与本次构建时间戳 $STAMP 不一致，仍按实际文件名保留"
+            fi
+            cp -v "$z" dist/
+            included="$included $dev"
+          done
+          if [ -z "${included// /}" ]; then
+            echo "::error::没有任何符合命名规则的固件整合包"
+            exit 1
+          fi
+          for d in $(echo "$ALL_DEVICES" | tr -d '[]" ' | tr ',' ' '); do
+            case " $included " in
+              *" $d "*) ;;
+              *) missing="$missing $d" ;;
+            esac
+          done
+
+          {
+            echo "# ZWRT 固件 · ${STAMP}"
+            echo
+            echo "本次构建的全部成功机型合并发布在同一个 Release 中，每个机型对应一个整合包（zip 内含 sysupgrade / initramfs / sha256sums.txt / 包清单 / 编译配置 / 发布说明）："
+            echo
+            for z in dist/*.zip; do
+              b=$(basename "$z")
+              [[ "$b" =~ ^zwrt-(.+)-([0-9]{6}-[0-9]{4})\.zip$ ]] && dev="${BASH_REMATCH[1]}" || dev="$b"
+              # 整合包 SHA256 由各机型打包步骤追加在 release-notes.md 末尾
+              hash=""
+              note_file="bundles/ZWRT-${dev}-${{ github.run_number }}-${{ github.run_attempt }}/release-notes.md"
+              if [ -f "$note_file" ]; then
+                line=$(grep -m1 '^- 整合包 SHA256：' "$note_file" || true)
+                [ -n "$line" ] && hash=$(sed -E 's/^- 整合包 SHA256：`([^`]+)`.*/\1/' <<< "$line")
+              fi
+              printf -- "- \`%s\`（%s）\n" "$b" "$dev"
+              [ -n "$hash" ] && printf -- "  - SHA256：\`%s\`\n" "$hash"
+            done
+            if [ -n "${missing// /}" ]; then
+              echo
+              echo "> 注意：本次未产出/编译失败的机型：\`${missing# }\`"
+            fi
+          } > notes.md
+
+          # 追加一段通用说明：版本/源码/配置/管理入口对所有机型一致，只写一次，
+          # 不再逐机型重复整段说明（整合包 SHA256 已在上方总览列出）
+          first_note=""
+          for z in dist/*.zip; do
+            b=$(basename "$z")
+            [[ "$b" =~ ^zwrt-(.+)-[0-9]{6}-[0-9]{4}\.zip$ ]] || continue
+            note_file="bundles/ZWRT-${BASH_REMATCH[1]}-${{ github.run_number }}-${{ github.run_attempt }}/release-notes.md"
+            if [ -f "$note_file" ]; then first_note="$note_file"; break; fi
+          done
+          fw_ver="25.12-snapshot-${STAMP}"
+          if [ -n "$first_note" ]; then
+            v=$(grep -m1 '^| 固件版本 |' "$first_note" | awk -F'|' '{print $3}' | tr -d '` ' | tr '[:upper:]' '[:lower:]' || true)
+            [ -n "$v" ] && fw_ver="$v"
+          fi
+          {
+            echo
+            echo "---"
+            echo
+            echo "## 固件信息"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            if [ -n "$first_note" ]; then
+              grep -E '^\| (管理地址|登录用户|登录密码|固件版本|编译时间|源码|配置仓库|触发方式) \|' "$first_note" || true
+            fi
+            echo
+            echo "### 产物说明"
+            echo
+            echo "固件整合包 \`zwrt-<机型>-${STAMP}.zip\`（Actions Artifact 同名 zip），同时按机型发布更新 Release \`<机型>-${STAMP}\`（供 \`luci-app-zwrt-update\` 在线升级，含未打包的 sysupgrade.bin 与 sha256sums.txt）。整合包解压后包含："
+            echo
+            echo "- \`zwrt-${fw_ver}-zte-<subtarget>-<机型>-squashfs-sysupgrade.bin\`：系统内升级用"
+            echo "- \`zwrt-${fw_ver}-zte-<subtarget>-<机型>-initramfs.itb\`：U-Boot / 原厂工具刷入用"
+            echo "- \`sha256sums.txt\`：包内文件校验（解压后 \`sha256sum -c sha256sums.txt\`）"
+            echo "- \`packages-<机型>.txt\`：完整包清单；\`config-<机型>.txt\`：编译配置；\`*.manifest\`：镜像文件清单；\`release-notes.md\`：本说明"
+          } >> notes.md
+          {
+            echo
+            echo "---"
+            echo
+            echo "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。"
+          } >> notes.md
+          echo "--- 合并发布说明预览 ---"
+          cat notes.md
+
+          # 同名 tag 已存在（极端情况下同分钟重跑）先清理再建，避免创建失败
+          gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$tag" dist/*.zip \
+            --target "$GITHUB_SHA" \
+            --title "ZWRT 固件 ${STAMP}" \
+            --notes-file notes.md \
+            --latest
+          echo "[OK] Release 已创建：${tag}（$(ls dist/*.zip | wc -l) 个机型整合包）"
+
+      - name: 写入任务摘要
+        run: |
+          set -euo pipefail
+          {
+            echo "### Release 已发布（多机型合并）"
+            echo
+            echo "- Tag：\`zwrt-${STAMP}\`"
+            echo "- 资产："
+            for z in dist/*.zip; do
+              echo "  - \`$(basename "$z")\`（$(du -h "$z" | cut -f1)）"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 按机型整理本次成功机型的编译包，生成门户站点并部署到 GitHub Pages
+  #   https://<owner>.github.io/<repo>/                              门户（固件下载 / 在线更新说明 / 各机型软件源与包列表）
+  #   https://<owner>.github.io/<repo>/pkgs/<机型>/packages.adb      各机型独立的签名 apk 索引
+  #   https://<owner>.github.io/<repo>/pkgs/<机型>/*.apk             对应机型的安装包
+  #   https://<owner>.github.io/<repo>/pkgs/<机型>/customfeeds.list  一行该机型索引地址
+  deploy-pages:
+    name: 发布在线软件源与 Pages 门户
+    # 依赖 publish-release：确保合并 Release（zwrt-<stamp>）已创建后再生成门户，
+    # 否则 gh api releases 可能早于 Release 创建，导致门户「最新构建」滞后一次
+    needs: [prepare, build, publish-release]
+    if: ${{ always() && !cancelled() && !inputs.check_only && (inputs.publish_run_id || inputs.release || github.event_name == 'schedule') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    # Pages 部署串行执行，避免两次运行同时改写站点
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 计算 Pages 地址
+        id: pages
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY%%/*}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          echo "base_url=https://${owner,,}.github.io/${repo}" >> "$GITHUB_OUTPUT"
+
+      - name: 检出门户生成脚本
+        uses: actions/checkout@v4
+        with:
+          path: cfg
+
+      - name: 检查签名密钥
+        id: key
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APK_SIGNING_KEY:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=在线软件源未发布::未配置 secrets.APK_SIGNING_KEY"
+            exit 0
+          fi
+          umask 077
+          mkdir -p sign
+          printf '%s\n' "$APK_SIGNING_KEY" | tr -d '\r' > sign/private-key.pem
+          if ! openssl ec -in sign/private-key.pem -check -noout >/dev/null 2>&1; then
+            echo "::error::APK_SIGNING_KEY 不是有效的 EC 私钥（需 prime256v1/P-256 PEM）"
+            exit 1
+          fi
+          openssl ec -in sign/private-key.pem -pubout -out sign/public-key.pem 2>/dev/null
+          chmod 644 sign/public-key.pem
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: 下载各机型的软件包集合
+        if: ${{ steps.key.outputs.enabled == 'true' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          # 当前 run 只取本次 attempt，避免 Re-run 混入上次 attempt 的旧包；
+          # 指定 publish_run_id 重发历史 run 时不过滤 attempt（历史 attempt 号未知）
+          pattern: ${{ inputs.publish_run_id && 'ZWRT-PKGS-*' || format('ZWRT-PKGS-*-{0}-{1}', github.run_number, github.run_attempt) }}
+          path: bundles
+          # 留空时取当前 run；指定 publish_run_id 时从历史 run 下载（用于重发/补发软件源）
+          run-id: ${{ inputs.publish_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 按机型整理软件包并重建签名索引
+        if: ${{ steps.key.outputs.enabled == 'true' }}
+        id: merge
+        env:
+          PUB_RUN: ${{ inputs.publish_run_id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tars=(bundles/*/pkg-bundle.tar)
+          if [ ${#tars[@]} -eq 0 ]; then
+            echo "::warning title=在线软件源未发布::没有收到任何机型的软件包集合（构建可能失败或未生成软件包），在线软件源与门户均保留上一版"
+            # 仅一条 warning 容易被忽略（job 仍为绿），把原因写进 Step Summary。
+            # 指定 publish_run_id 时最常见的原因是目标 run 的 ZWRT-PKGS-* 已过期或被 cleanup 清掉。
+            {
+              echo "## ⚠️ 在线软件源与门户未更新"
+              echo
+              echo "- 没有收到任何机型的软件包集合（\`ZWRT-PKGS-*/pkg-bundle.tar\`），本次未改动站点，仍为上一版。"
+              echo "- 当前 \`publish_run_id\`：\`${PUB_RUN:-（未指定，使用本次运行）}\`"
+              echo "- 注意：\`ZWRT-PKGS-*\` artifact 仅保留 3 天，且 cleanup 每机型只保留最近 3 份；超出这个范围的历史 run 无法用于重发。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          work="$PWD"
+          rm -rf extract site; mkdir -p extract site/pkgs
+
+          # 在线软件源按机型完全独立：每个机型只收录自己编译出的 .apk，不再跨机型合并，
+          # 因此不会出现同名 kmod / 设备相关包被别的机型版本覆盖的问题。
+          # artifact 名形如 ZWRT-PKGS-<机型>-<run_number>-<run_attempt>；同一机型若存在多份
+          # （历史 run 多次 attempt），按 attempt/run 从新到旧处理，只采用最新一份。
+          declare -A seen=()
+          while read -r _att _run t; do
+            [ -n "$t" ] || continue
+            name=$(basename "$(dirname "$t")")
+            rest="${name#ZWRT-PKGS-}"
+            dev="${rest%%-*}"
+            if [ "$rest" = "$name" ] || [ -z "$dev" ]; then
+              echo "::warning::无法从 artifact 名解析机型，跳过：$name"
+              continue
+            fi
+            if [ -n "${seen[$dev]:-}" ]; then
+              echo "[i] $name：机型 $dev 已采用 ${seen[$dev]}（更新的 attempt），忽略该份"
+              continue
+            fi
+            d="extract/$name"; mkdir -p "$d"
+            tar -xf "$t" -C "$d"
+            n=$(find "$d/pkgs" -maxdepth 1 -name '*.apk' 2>/dev/null | wc -l)
+            if [ "$n" -eq 0 ]; then
+              echo "::warning::$name 没有 .apk，跳过"
+              continue
+            fi
+            mkdir -p "site/pkgs/$dev"
+            cp "$d"/pkgs/*.apk "site/pkgs/$dev/"
+            seen[$dev]="$name"
+            echo "[i] $name -> 机型 $dev，$n 个 apk"
+          done < <(
+            for t in "${tars[@]}"; do
+              name=$(basename "$(dirname "$t")")
+              rest="${name#ZWRT-PKGS-}"
+              suffix="${rest#*-}"
+              att="${suffix##*-}"
+              run="${suffix%-*}"
+              case "$att" in ''|*[!0-9]*) att=0 ;; esac
+              case "$run" in ''|*[!0-9]*) run=0 ;; esac
+              printf '%010d %010d %s\n' "$att" "$run" "$t"
+            done | sort -r
+          )
+
+          count=0
+          count_map=""
+          feed_map=""
+          for d in site/pkgs/*/; do
+            [ -d "$d" ] || continue
+            dev=$(basename "$d")
+            n=$(find "$d" -maxdepth 1 -name '*.apk' | wc -l)
+            if [ "$n" -eq 0 ]; then rm -rf "$d"; continue; fi
+            count=$((count + n))
+            count_map="${count_map}${dev}=${n};"
+            feed_map="${feed_map}${dev}=true;"
+          done
+          # 汇总各机型 bundle 里的构建元数据（上游 commit / 内核 / 工作流 commit），供门户展示
+          python3 - "$work/build-meta.json" <<'PY'
+          import glob, json, os, sys
+          meta = {}
+          for p in sorted(glob.glob("extract/*/meta.json")):
+              try:
+                  with open(p, encoding="utf-8") as f:
+                      m = json.load(f)
+              except Exception:
+                  continue
+              if not isinstance(m, dict):
+                  continue
+              for k in ("upstream_repo", "upstream_ref", "upstream_sha", "kernel", "workflow_repo",
+                        "workflow_sha", "workflow_ref", "run_number", "run_attempt", "stamp"):
+                  if m.get(k) not in (None, "") and k not in meta:
+                      meta[k] = m[k]
+          meta["devices"] = sorted(d for d in os.listdir("site/pkgs") if os.path.isdir(os.path.join("site/pkgs", d)))
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(meta, f, ensure_ascii=False)
+          print("[i] build-meta: " + json.dumps(meta, ensure_ascii=True))
+          PY
+          echo "[i] 按机型整理完成：共 $count 个 apk（${count_map%;}）"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning title=在线软件源未发布::没有收到任何机型的软件包，在线软件源与门户均保留上一版"
+            {
+              echo "## ⚠️ 在线软件源与门户未更新"
+              echo
+              echo "- 收到的软件包集合里没有任何 \`.apk\`，本次未改动站点，仍为上一版。"
+              echo "- 请检查构建日志中「编译仅软件源包」与「收集产物」步骤。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          total_mb=$(du -sm site/pkgs | cut -f1)
+          if [ "$total_mb" -gt 900 ]; then
+            echo "::warning::软件源体积 ${total_mb} MiB，已接近 GitHub Pages 1 GiB 站点上限，发布可能失败"
+          fi
+
+          # 复用构建产物里带上的 host apk（含它依赖的 staging 库）生成签名索引
+          apk_bin=""
+          for cand in extract/*/hostbin/apk; do
+            [ -f "$cand" ] || continue
+            # 后面会 cd 进 site/pkgs/<机型> 再执行，必须是绝对路径
+            cand="$(realpath "$cand")"
+            chmod +x "$cand" || true
+            libs="$(dirname "$cand")/lib"
+            if LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$cand" --version >/dev/null 2>&1; then
+              apk_bin="$cand"; break
+            fi
+          done
+          if [ -z "$apk_bin" ]; then
+            # 无法重建签名索引时不再停更整站：门户与固件下载卡片照常部署，但本次不发布软件源索引。
+            # 不能只把上一版 packages.adb 拷回来：Pages 是整站原子替换，site/pkgs/<机型> 里只有本次的 apk，
+            # 旧索引引用的旧版本 apk 可能已不在站点里，设备 apk update 后装包会 404 或索引/包校验不符。
+            # 因此本次删除全部索引、不写 customfeeds.list，门户会明确标注「在线软件源暂不可用」并去掉已签名徽章。
+            echo "::warning title=在线软件源暂不可用::未能找到可在发布环境运行的 host apk（上游路径可能已变化），本次不生成 packages.adb；门户会标注在线软件源暂不可用，固件与 apk 文件照常发布"
+            find site/pkgs -type f -name packages.adb -delete
+            feed_map=""
+            for d in site/pkgs/*/; do
+              [ -d "$d" ] || continue
+              feed_map="${feed_map}$(basename "$d")=false;"
+            done
+            echo "count=$count" >> "$GITHUB_OUTPUT"
+            echo "total_mb=$total_mb" >> "$GITHUB_OUTPUT"
+            echo "count_map=${count_map%;}" >> "$GITHUB_OUTPUT"
+            echo "feed_map=${feed_map%;}" >> "$GITHUB_OUTPUT"
+            echo "feed_ok=false" >> "$GITHUB_OUTPUT"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          libs="$(dirname "$apk_bin")/lib"
+          for d in site/pkgs/*/; do
+            [ -d "$d" ] || continue
+            dev=$(basename "$d")
+            ( cd "$d" && LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$apk_bin" mkndx \
+                --root "$work/sign" --keys-dir "$work/sign" --allow-untrusted \
+                --sign "$work/sign/private-key.pem" --output packages.adb \
+                *.apk ) || { echo "::error::机型 ${dev} 的 apk mkndx 生成签名索引失败"; exit 1; }
+            ls -lh "$d/packages.adb"
+          done
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "total_mb=$total_mb" >> "$GITHUB_OUTPUT"
+          echo "count_map=${count_map%;}" >> "$GITHUB_OUTPUT"
+          echo "feed_map=${feed_map%;}" >> "$GITHUB_OUTPUT"
+          echo "feed_ok=true" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: 拉取最新 Release 信息
+        id: relmeta
+        if: ${{ steps.key.outputs.enabled == 'true' && steps.merge.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAMP: ${{ needs.prepare.outputs.stamp }}
+          PUB_RUN: ${{ inputs.publish_run_id }}
+        run: |
+          set -euo pipefail
+          # publish-release 已先完成，这里再轮询等 GitHub API 可见本次合并 Release
+          # （API 有最终一致性延迟；若 publish-release 失败/跳过则超时后告警并继续部署软件源）
+          want="zwrt-${STAMP}"
+          echo '[]' > releases.json
+          api_fail=0
+          api_ok=0
+          for i in $(seq 1 30); do
+            # 网络抖动 / API 限流不应让整个 step 失败而跳过 Pages 部署；
+            # 失败时重试，JSON 先落临时文件再替换，避免把 releases.json 截断成空文件
+            if ! raw=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" 2>/dev/null); then
+              api_fail=$((api_fail + 1))
+              echo "[i] GitHub API 拉取 Release 列表失败（$i/30，可能网络抖动或限流），5 秒后重试"
+              sleep 5
+              continue
+            fi
+            if ! { printf '%s' "$raw" | jq -s 'add // []' > releases.tmp && mv -f releases.tmp releases.json; }; then
+              api_fail=$((api_fail + 1))
+              echo "[i] 解析 Release 列表失败（$i/30），5 秒后重试"
+              sleep 5
+              continue
+            fi
+            api_ok=1
+            if [ -n "$PUB_RUN" ] || jq -e --arg t "$want" '.[] | select(.tag_name == $t)' releases.json >/dev/null; then
+              break
+            fi
+            echo "[i] 等待合并 Release $want 对 API 可见（$i/30）"
+            sleep 5
+          done
+          if [ "$api_fail" -gt 0 ]; then
+            echo "::warning::拉取 Release 列表累计失败 $api_fail 次（网络抖动或 API 限流）"
+          fi
+          # 30 次全部失败（从未成功取到过 Release 列表）：不要用空列表覆盖门户，
+          # 直接跳过本次门户/软件源部署，保留上一版站点
+          if [ "$api_ok" -eq 0 ]; then
+            echo "::warning title=在线软件源与门户未更新::连续 30 次无法获取 Release 列表（网络或 API 异常），保留上一版站点"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          if [ -z "$PUB_RUN" ] && ! jq -e --arg t "$want" '.[] | select(.tag_name == $t)' releases.json >/dev/null; then
+            echo "::warning::本次合并 Release $want 尚未出现在 API 中，门户将暂时显示上一次构建"
+          fi
+          echo "[i] 获取到 $(python3 -c 'import json; print(len(json.load(open("releases.json"))))') 条 Release"
+
+      - name: 生成 Pages 门户
+        if: ${{ steps.key.outputs.enabled == 'true' && steps.merge.outputs.ready == 'true' && steps.relmeta.outputs.ok == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 cfg/scripts/gen_pages.py \
+            --releases releases.json \
+            --pkgs-dir site/pkgs \
+            --meta build-meta.json \
+            --out-dir site \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pages-url "${{ steps.pages.outputs.base_url }}"
+          ls -la site
+
+      - name: 上传 Pages 站点
+        if: ${{ steps.key.outputs.enabled == 'true' && steps.merge.outputs.ready == 'true' && steps.relmeta.outputs.ok == 'true' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: 部署到 GitHub Pages
+        id: deployment
+        if: ${{ steps.key.outputs.enabled == 'true' && steps.merge.outputs.ready == 'true' && steps.relmeta.outputs.ok == 'true' }}
+        uses: actions/deploy-pages@v4
+
+      - name: 清理旧的 pkgs Release（在线软件源已迁移到 Pages）
+        if: ${{ steps.key.outputs.enabled == 'true' && steps.merge.outputs.ready == 'true' && steps.deployment.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view pkgs >/dev/null 2>&1; then
+            gh release delete pkgs --yes --cleanup-tag >/dev/null 2>&1 || true
+            echo "[OK] 已删除旧的 pkgs Release（在线软件源已迁移到 GitHub Pages）"
+          else
+            echo "[i] 旧的 pkgs Release 不存在，跳过"
+          fi
+
+      - name: 写入任务摘要
+        if: ${{ steps.key.outputs.enabled == 'true' && steps.merge.outputs.ready == 'true' && steps.relmeta.outputs.ok == 'true' }}
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url || steps.pages.outputs.base_url }}
+          PKG_COUNT: ${{ steps.merge.outputs.count }}
+          TOTAL_MB: ${{ steps.merge.outputs.total_mb }}
+          FEED_OK: ${{ steps.merge.outputs.feed_ok }}
+          FEED_MAP: ${{ steps.merge.outputs.feed_map }}
+          COUNT_MAP: ${{ steps.merge.outputs.count_map }}
+          PKG_SOURCE: ${{ inputs.publish_run_id && '复用历史构建的软件包集合 · 重新发布' || '本次构建按机型分别发布的编译产物' }}
+        run: |
+          set -euo pipefail
+          base="${PAGE_URL%/}"
+          declare -A counts=()
+          IFS=';' read -r -a cpairs <<< "${COUNT_MAP:-}"
+          for pair in "${cpairs[@]}"; do
+            [ -n "$pair" ] || continue
+            counts["${pair%%=*}"]="${pair#*=}"
+          done
+          {
+            echo "### GitHub Pages 已更新"
+            echo
+            echo "- 门户：${base}/"
+            if [ "${FEED_OK:-true}" = "true" ]; then
+              echo "- 在线软件源（按机型独立发布，固件内 \`/etc/apk/repositories.d/customfeeds.list\` 已指向各自机型索引）："
+              IFS=';' read -r -a fpairs <<< "${FEED_MAP:-}"
+              for pair in "${fpairs[@]}"; do
+                [ -n "$pair" ] || continue
+                dev="${pair%%=*}"; ok="${pair#*=}"
+                if [ "$ok" = "true" ]; then
+                  echo "  - \`${dev}\`：${base}/pkgs/${dev}/packages.adb（已签名，${counts[$dev]:-?} 个包）"
+                else
+                  echo "  - \`${dev}\`：**暂不可用**（本次未能生成签名索引 \`packages.adb\`，门户已标注，下一次构建成功后自动恢复）"
+                fi
+              done
+              echo "- 公钥内置于 \`/etc/apk/keys/public-key.pem\`"
+            else
+              echo "- 在线软件源：**暂不可用**（本次未能生成签名索引 \`packages.adb\`，门户已标注并移除已签名徽章；固件与 apk 文件照常发布，下一次构建成功后自动恢复）"
+            fi
+            echo "- 软件包合计：${PKG_COUNT} 个，约 ${TOTAL_MB} MiB（${PKG_SOURCE}）"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "[OK] 门户已发布到 GitHub Pages：${base}/（在线软件源 feed_ok=${FEED_OK:-true}，按机型独立：${FEED_MAP:-}）"
+
+  # 全部发布与部署完成后统一清理：每个机型保留最近几次（artifact / Release / dl 缓存）
+  cleanup:
+    name: 清理旧产物
+    # 排在发布与部署之后，避免清理与 artifact 下载/Release 创建并发打架
+    needs: [prepare, build, publish-release, deploy-pages]
+    if: ${{ always() && !cancelled() && !inputs.check_only && !inputs.publish_run_id }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      KEEP_ART: '3'
+      KEEP_REL: '3'
+      # ccache 滚动缓存只留最近 KEEP_CACHE 份（单份约 3~5G，远低于 10G 仓库缓存上限）
+      KEEP_CACHE: '1'
+      # dl 按周缓存保留最近 KEEP_DL 份（每周一份，约 2~4G；与 ccache 合计控制在配额内）
+      KEEP_DL: '2'
+      DEVICES: ${{ needs.prepare.outputs.devices }}
+    steps:
+      - name: 每个机型只保留最近几次
+        run: |
+          set -uo pipefail
+          set +e   # 清理失败不影响主任务结论
+          repo="${{ github.repository }}"
+          devs=$(echo "$DEVICES" | tr -d '[]" ' | tr ',' ' ')
+          if [ -z "${devs// /}" ]; then
+            echo "[i] 没有机型，跳过清理"
+            exit 0
+          fi
+          echo "=== 保留 artifact ${KEEP_ART} / release ${KEEP_REL} / ccache ${KEEP_CACHE} / dl ${KEEP_DL} ==="
+          echo "机型：$devs"
+
+          ART=/tmp/art.tsv; REL=/tmp/rel.json; CAC=/tmp/cac.json
+          # --paginate 才不会只拿到第一页 100 条；API 抖动时落空文件，避免 awk 报错或读到半截
+          gh api --paginate "repos/$repo/actions/artifacts?per_page=100" \
+            -q '.artifacts[] | [.id, .name, .created_at] | @tsv' > "$ART" || : > "$ART"
+          gh release list --limit 1000 --json tagName,createdAt > "$REL" 2>/dev/null || echo '[]' > "$REL"
+          gh cache list --limit 1000 --json id,key,createdAt > "$CAC" 2>/dev/null || echo '[]' > "$CAC"
+
+          for dev in $devs; do
+            echo "--- $dev ---"
+
+            # 1) artifact：固件与软件包集合分别保留最近 KEEP_ART 份（混算会误删本次产物）
+            #    名字形如 ZWRT-<device>-<run_number>-<run_attempt> / ZWRT-PKGS-<device>-<run_number>-<run_attempt>
+            #    兼容旧命名（无 -<run_attempt>）；锚定正则避免机型名互为前缀时误删
+            for prefix in "ZWRT-" "ZWRT-PKGS-"; do
+              awk -F'\t' -v p="^${prefix}${dev}-[0-9]+(-[0-9]+)?$" '$2 ~ p {print $3"\t"$1}' "$ART" |
+                sort -r | tail -n +$((KEEP_ART + 1)) | cut -f2 |
+                while read -r id; do
+                  [ -n "$id" ] || continue
+                  echo "  删 artifact id=$id"
+                  gh api -X DELETE "repos/$repo/actions/artifacts/$id" >/dev/null 2>&1 || true
+                done
+            done
+
+            # 2) Release 统一在循环外处理（合并 Release + 按机型更新 Release）
+          done
+
+          # 2) 合并 Release：tag 形如 zwrt-<yymmdd-HHMM>，保留最近 KEEP_REL 次（Latest）
+          jq -r --argjson k "$KEEP_REL" \
+            'sort_by(.createdAt) | reverse | map(select(.tagName | test("^zwrt-[0-9]{6}-[0-9]{4}$"))) | .[$k:] | .[].tagName' "$REL" |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "  删 release $tag"
+            gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          done
+
+          # 2b) 在线更新用的按机型 Release（<device>-<yymmdd-HHMM>）：每个机型保留最近 KEEP_REL 份
+          for dev in $devs; do
+            jq -r --arg re "^${dev}-[0-9]{6}-[0-9]{4}$" --argjson k "$KEEP_REL" \
+              'sort_by(.createdAt) | reverse | map(select(.tagName | test($re))) | .[$k:] | .[].tagName' "$REL" |
+            while read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "  删按机型 release $tag"
+              gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+            done
+          done
+
+          # 2c) 旧版 fwupdate 滚动通道 ota-<device>：已由按机型 Release 取代，清理历史残留
+          jq -r --arg re "^ota-[A-Za-z0-9_-]+$" \
+            '.[] | select(.tagName | test($re)) | .tagName' "$REL" |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "  删旧 OTA release $tag"
+            gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          done
+
+          # 3) dl 按周缓存：key 形如 zwrt-dl-<repo>-<ref>-<YYYYWW>（ISO 周号 6 位，如 202653），保留最近 KEEP_DL 份
+          jq -r --arg re '^zwrt-dl-.+-[0-9]{6}$' --argjson k "$KEEP_DL" \
+            'sort_by(.createdAt) | reverse | map(select(.key | test($re))) | .[$k:] | .[].id' "$CAC" |
+          while read -r cid; do
+            [ -n "$cid" ] || continue
+            echo "  删旧 dl cache id=$cid"
+            gh cache delete "$cid" >/dev/null 2>&1 || true
+          done
+
+          # 3b) ccache 滚动缓存：key 形如 zwrt-ccache-<run_id>-<run_attempt>，只留最近 KEEP_CACHE 份（1 份）
+          jq -r --arg re '^zwrt-ccache-[0-9]+-[0-9]+$' --argjson k "$KEEP_CACHE" \
+            'sort_by(.createdAt) | reverse | map(select(.key | test($re))) | .[$k:] | .[].id' "$CAC" |
+          while read -r cid; do
+            [ -n "$cid" ] || continue
+            echo "  删旧 ccache id=$cid"
+            gh cache delete "$cid" >/dev/null 2>&1 || true
+          done
+
+          # 4) 清理旧版缓存：zwrt-shared-<run_id>-<run_attempt>（dl+ccache 合并缓存）
+          #    以及更早的 dl-<device>-<run_id> / ccache-<device>-<run_id>，新流程已不再生成
+          jq -r 'sort_by(.createdAt) | reverse
+                 | map(select(.key | test("^zwrt-shared-[0-9]+-[0-9]+$") or test("^(dl|ccache)-[a-z0-9_-]+-[0-9]+$")))
+                 | .[].id' "$CAC" |
+          while read -r cid; do
+            [ -n "$cid" ] || continue
+            echo "  删旧版 cache id=$cid"
+            gh cache delete "$cid" >/dev/null 2>&1 || true
+          done
+
+          echo "[OK] 清理完成"
+

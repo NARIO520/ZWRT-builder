@@ -1,0 +1,15 @@
+#!/bin/sh
+# Register the Lusion theme but do not change the default theme.
+# Upstream ZWRT keeps Design as the default via 99-zx279133-theme;
+# the original 85_luci-theme-lusion script forces mediaurlbase to Lusion on boot.
+
+if ! uci -q get luci.themes.Lusion >/dev/null 2>&1; then
+	uci set luci.themes.Lusion=/luci-static/lusion
+	uci commit luci
+fi
+
+[ -d /etc/lusion ] || mkdir -p /etc/lusion
+[ -f /etc/config/lusion ] || touch /etc/config/lusion
+
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
+exit 0

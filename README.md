@@ -52,7 +52,7 @@ ZWRT-builder/
 | `scripts/gen_pages.py` | 生成 GitHub Pages 门户（由部署 job 调用） | 门户页面无法生成（在线源与固件不受影响） |
 | `scripts/clean_dl_junk.sh` | `clean_dl_junk` 清理函数，下载源码包与仅软件源包两步 `source` 复用 | 两个步骤找不到清理函数，编译直接失败 |
 
-**`files/` 覆盖优先级**：仓库的 `files/` 会先并入源码树，随后工作流硬编码生成 `files/etc/config/luci`（默认 Lusion 主题）、`files/etc/config/zwrt_update`（在线更新指向当前仓库）、`files/etc/apk/repositories.d/customfeeds.list` 与 `distfeeds.list`（在线软件源）。这几处后写入、优先级高于 `files/` 中的同名文件，会直接覆盖；要改这些需改 `build-firmware.yml`，其余文件（如 `etc/config/network`、`etc/config/uhttpd`、`etc/shadow`）可正常放在 `files/` 覆盖。
+**`files/` 覆盖优先级**：仓库的 `files/` 会先并入源码树，随后工作流硬编码生成 `files/etc/config/zwrt_update`（在线更新指向当前仓库）、`files/etc/apk/repositories.d/customfeeds.list` 与 `distfeeds.list`（在线软件源）。这几处后写入、优先级高于 `files/` 中的同名文件，会直接覆盖；要改这些需改 `build-firmware.yml`，其余文件（如 `etc/config/network`、`etc/config/uhttpd`、`etc/shadow`）可正常放在 `files/` 覆盖。仓库还通过 `files/etc/uci-defaults/85_luci-theme-lusion` 覆盖了主题包自带的首启脚本：只注册 Lusion 主题，不修改默认主题，默认主题保持上游原版 `Design`。
 
 ---
 
@@ -135,20 +135,20 @@ Actions → 左侧 `Build Firmware` → `Run workflow`，按需勾选：
 
 **定时**
 
-默认每天一次，北京时间 **03:07**：
+默认每天一次，北京时间 **01:07**：
 
 ```yaml
   schedule:
-    - cron: '7 3 * * *'
+    - cron: '7 1 * * *'
       timezone: "Asia/Shanghai"
 ```
 
 改间隔只动这个 block：
 
 ```yaml
-    - cron: '7 3 * * *'        # 每天 03:07（当前）
-    - cron: '7 3 */3 * *'      # 每 3 天 03:07
-    - cron: '7 3 * * 1'        # 每周一 03:07
+    - cron: '7 1 * * *'        # 每天 01:07（当前）
+    - cron: '7 1 */3 * *'      # 每 3 天 01:07
+    - cron: '7 1 * * 1'        # 每周一 01:07
 ```
 
 三个要点：
@@ -332,7 +332,7 @@ apk upgrade                    # 按软件源升级已装包（整机升级请�
 - **ZTE 光猫功能**：`luci-app-zte-audit` + `zte-audit`（L7 行为审计）、`luci-app-zmesh` + `zmeshd` + `zmesh-agent`（Wi-Fi Mesh / EasyMesh）、`luci-app-zte-iptv` + `zte-iptv-omcproxy` + `zte-iptv-msd`（IPTV）、`luci-app-zte-oc`（NPU / CCI / NPPT 频率控制）
 - **代理 / 网关**：`luci-app-prism`（轻量透明代理路由 + NPU TUN 控制器）、`luci-app-flowproxy`（流量分流管理界面）、`luci-app-lumen`（纯 C 轻量网关）
 - **固件升级**：`luci-app-zwrt-update`（按机型 Release 匹配、SHA-256 校验与在线升级，源码来自 `packages.extra.conf`）
-- **默认主题**：`luci-theme-lusion`（玻璃风格 LuCI 主题，自带首页仪表盘与亮/暗/自动模式，构建时写入 `files/etc/config/luci` 并由主题自带 `uci-defaults` 设为默认，源码来自 `packages.extra.conf`）
+- **可选主题**：`luci-theme-lusion`（玻璃风格 LuCI 主题，自带首页仪表盘与亮/暗/自动模式；默认主题保持上游原版 `Design`，Lusion 仅注册为可选主题，可在 LuCI 中手动切换；源码来自 `packages.extra.conf`）
 
 其余保持上游默认：
 

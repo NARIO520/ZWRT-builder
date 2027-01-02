@@ -1,16 +1,16 @@
 name: Build Firmware
 
 on:
-  # 定时自动编译：每天一次（北京时间 03:07）
+  # 定时自动编译：每天一次（北京时间 01:07）
   #   timezone 用 IANA 时区名，cron 按该时区解释（GitHub 已支持，不要再换算成 UTC）
   #   分钟故意不写 0：整点是 schedule 最拥堵的时刻，容易被延迟甚至直接丢弃
   # 改间隔只动下面 schedule 块：
-  #   每天 03:07        '7 3 * * *'
-  #   每 3 天           '7 3 */3 * *'
-  #   每周一 03:07      '7 3 * * 1'
+  #   每天 01:07        '7 1 * * *'
+  #   每 3 天           '7 1 */3 * *'
+  #   每周一 01:07      '7 1 * * 1'
   # 定时跑时用的是下面「默认被选中」的四台机型
   schedule:
-    - cron: '7 3 * * *'
+    - cron: '7 1 * * *'
       timezone: "Asia/Shanghai"
   workflow_dispatch:
     inputs:
@@ -255,42 +255,8 @@ jobs:
               option repository '${GITHUB_REPOSITORY}'
           EOF
           echo "[i] 在线更新配置: repository=${GITHUB_REPOSITORY}"
-          # 默认主题：Lusion（主题自带 85_luci-theme-lusion 首启脚本同样会设为默认，这里写死保证首启即生效）
-          cat > files/etc/config/luci <<'EOF'
-          config core main
-              option lang auto
-              option mediaurlbase /luci-static/lusion
-              option resourcebase /luci-static/resources
-              option ubuspath /ubus/
-
-          config extern flash_keep
-              option uci "/etc/config/"
-              option dropbear "/etc/dropbear/"
-              option openvpn "/etc/openvpn/"
-              option passwd "/etc/passwd"
-              option opkg "/etc/opkg.conf"
-              option firewall "/etc/firewall.user"
-              option uploads "/lib/uci/upload/"
-
-          config internal languages
-
-          config internal sauth
-              option sessionpath "/tmp/luci-sessions"
-              option sessiontime 3600
-
-          config internal ccache
-              option enable 1
-
-          config internal themes
-              option Lusion /luci-static/lusion
-
-          config internal apply
-              option rollback 90
-              option holdoff 4
-              option timeout 5
-              option display 1.5
-          EOF
-          echo "[i] 默认主题: Lusion (/luci-static/lusion)"
+          # 默认主题保持上游原版 Design；Lusion 仅作为可选主题，由仓库 files/etc/uci-defaults/85_luci-theme-lusion 注册
+          echo "[i] 默认主题: 上游原版（Design）；Lusion 仅注册为可选主题"
           echo "[i] 当前配置清单:"
           ls -l plugins*.conf packages.extra.conf packages.repo.conf feeds.extra.conf 2>/dev/null || true
 
